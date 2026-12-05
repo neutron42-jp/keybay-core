@@ -157,6 +157,43 @@ def run_remove_module(config_dir: Path, name: str) -> None:
         raise RuntimeError((proc.stderr or proc.stdout).strip() or "remove failed")
 
 
+def run_custom_action(
+    config_dir: Path,
+    plugin_id: str,
+    action_id: str,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    live = query_control_socket(
+        "custom_action",
+        {"plugin_id": plugin_id, "action_id": action_id, "payload": payload or {}},
+        timeout_sec=15.0,
+    )
+    if isinstance(live, dict):
+        return live
+    ctl = find_keybayctl()
+    proc = subprocess.run(
+        [
+            ctl,
+            "--config-dir",
+            str(config_dir),
+            "action",
+            plugin_id,
+            action_id,
+            "--payload",
+            json.dumps(payload or {}),
+        ],
+        text=True,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout).strip() or f"action '{action_id}' failed")
+    try:
+        parsed = json.loads(proc.stdout)
+        return parsed if isinstance(parsed, dict) else {"message": str(parsed)}
+    except json.JSONDecodeError:
+        return {"message": proc.stdout.strip() or "Done"}
+
+
 def load_config_toml(config_path: Path) -> dict[str, Any]:
     if not config_path.is_file():
         return {
@@ -385,7 +422,9 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(header)
         toolbar.set_content(self._stack)
-        self.set_content(toolbar)
+        self._toast_overlay = Adw.ToastOverlay()
+        self._toast_overlay.set_child(toolbar)
+        self.set_content(self._toast_overlay)
 
         # Tab 0: Overview (status, active slot summary, runtime)
         self._overview_page = Adw.PreferencesPage()
@@ -449,7 +488,7 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
         self._slot_pages: dict[str, Adw.PreferencesPage] = {}
         self._slot_selector_groups: dict[str, Adw.PreferencesGroup] = {}
         self._slot_selector_rows: dict[str, Adw.ComboRow | None] = {}
-        self._slot_schema_groups: dict[str, Adw.PreferencesGroup | None] = {}
+        self._slot_schema_groups: dict[str, list[Adw.PreferencesGroup]] = {}
 
         for slot_key, tab_label, _slot_title, slot_desc, icon_name in SLOTS:
             page = Adw.PreferencesPage()
@@ -462,7 +501,7 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
             self._slot_pages[slot_key] = page
             self._slot_selector_groups[slot_key] = sel_grp
             self._slot_selector_rows[slot_key] = None
-            self._slot_schema_groups[slot_key] = None
+            self._slot_schema_groups[slot_key] = []
 
         self._catalog: dict[str, Any] = {}
         self._config: dict[str, Any] = {}
@@ -586,10 +625,9 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
             sel_grp.remove(old_row)
             self._slot_selector_rows[slot_key] = None
 
-        old_schema = self._slot_schema_groups.get(slot_key)
-        if old_schema is not None:
+        for old_schema in self._slot_schema_groups.get(slot_key, []):
             page.remove(old_schema)
-            self._slot_schema_groups[slot_key] = None
+        self._slot_schema_groups[slot_key] = []
 
         slots_cfg = self._config.get("slots", {})
         slot_title = next(st for sk, _tl, st, _sd, _ic in SLOTS if sk == slot_key)
@@ -614,9 +652,10 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
 
         meta = by_id.get(current_id)
         if meta:
-            grp = self._build_plugin_group(meta)
-            page.add(grp)
-            self._slot_schema_groups[slot_key] = grp
+            groups = self._build_plugin_groups(meta)
+            for grp in groups:
+                page.add(grp)
+            self._slot_schema_groups[slot_key] = groups
 
     def _rebuild_ui(self) -> None:
         self._rebuilding = True
@@ -736,39 +775,106 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
         self._config.setdefault("plugins", {}).setdefault(plugin_id, {})[key] = val
         self._schedule_save()
 
-    def _build_plugin_group(self, meta: dict[str, Any]) -> Adw.PreferencesGroup:
+    def _show_toast(self, message: str) -> None:
+        self._toast_overlay.add_toast(Adw.Toast(title=message))
+
+    def _trigger_custom_action(
+        self,
+        btn: Gtk.Button,
+        plugin_id: str,
+        act: dict[str, Any],
+    ) -> None:
+        action_id = act["id"]
+        label = act.get("label", action_id)
+        orig_label = btn.get_label()
+        btn.set_sensitive(False)
+        btn.set_label("Working…")
+
+        def worker() -> None:
+            try:
+                res = run_custom_action(self._config_dir, plugin_id, action_id)
+                msg = res.get("message") or f"{label}: completed"
+                GLib.idle_add(on_done, msg, None)
+            except Exception as exc:
+                GLib.idle_add(on_done, None, str(exc))
+
+        def on_done(msg: str | None, err: str | None) -> bool:
+            btn.set_sensitive(True)
+            btn.set_label(orig_label)
+            if err:
+                self._show_toast(f"{label} failed: {err}")
+            else:
+                self._show_toast(msg or f"{label} completed")
+            return False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @staticmethod
+    def _split_field_category(field: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
+        desc = field.get("description") or ""
+        if desc.startswith("[") and "]" in desc:
+            end = desc.index("]")
+            cat = desc[1:end].strip()
+            rest = desc[end + 1 :].lstrip()
+            cloned = dict(field)
+            cloned["description"] = rest
+            return (cat or None), cloned
+        return None, field
+
+    def _build_plugin_groups(self, meta: dict[str, Any]) -> list[Adw.PreferencesGroup]:
         schema = meta.get("config_schema") or {}
         plugin_id = schema.get("plugin_id") or meta["id"]
-        title = schema.get("display_name") or meta.get("name") or plugin_id
-        desc = schema.get("description") or ""
-        grp = Adw.PreferencesGroup(title=GLib.markup_escape_text(title))
-        if desc:
-            grp.set_description(GLib.markup_escape_text(desc))
+        base_title = schema.get("display_name") or meta.get("name") or plugin_id
+        base_desc = schema.get("description") or ""
 
         fields = schema.get("fields") or []
         custom_actions = schema.get("custom_actions") or []
         if not fields and not custom_actions:
+            grp = Adw.PreferencesGroup(title=GLib.markup_escape_text(base_title))
+            if base_desc:
+                grp.set_description(GLib.markup_escape_text(base_desc))
             empty_row = Adw.ActionRow(
                 title=f"{meta.get('name', plugin_id)}",
                 subtitle="No additional settings for this module",
             )
             grp.add(empty_row)
-            return grp
+            return [grp]
 
-        for field in fields:
-            grp.add(self._build_field_row(plugin_id, field))
+        groups: list[Adw.PreferencesGroup] = []
+        bucket_map: dict[str, Adw.PreferencesGroup] = {}
+        for raw_field in fields:
+            cat, clean_field = self._split_field_category(raw_field)
+            key_name = cat or "__default__"
+            grp = bucket_map.get(key_name)
+            if grp is None:
+                title = f"{base_title} — {cat}" if cat else base_title
+                grp = Adw.PreferencesGroup(title=GLib.markup_escape_text(title))
+                if not groups and base_desc:
+                    grp.set_description(GLib.markup_escape_text(base_desc))
+                bucket_map[key_name] = grp
+                groups.append(grp)
+            grp.add(self._build_field_row(plugin_id, clean_field))
 
-        for act in custom_actions:
-            act_row = Adw.ActionRow(
-                title=GLib.markup_escape_text(act.get("label", act["id"])),
-                subtitle=GLib.markup_escape_text(act.get("description") or ""),
+        if custom_actions:
+            tools_grp = Adw.PreferencesGroup(
+                title=GLib.markup_escape_text(f"{base_title} — Tools & Maintenance"),
+                description="Live backend dialogs, cache/history maintenance, and server synchronization",
             )
-            btn = Gtk.Button(label="Open")
-            btn.set_valign(Gtk.Align.CENTER)
-            act_row.add_suffix(btn)
-            grp.add(act_row)
+            for act in custom_actions:
+                act_row = Adw.ActionRow(
+                    title=GLib.markup_escape_text(act.get("label", act["id"])),
+                    subtitle=GLib.markup_escape_text(act.get("description") or ""),
+                )
+                act_id = act["id"]
+                btn_lbl = "Open" if ("dialog" in act_id or "tool" in act_id or "open_" in act_id) else "Run"
+                btn = Gtk.Button(label=btn_lbl)
+                btn.set_valign(Gtk.Align.CENTER)
+                btn.connect("clicked", lambda b, pid=plugin_id, a=act: self._trigger_custom_action(b, pid, a))
+                act_row.add_suffix(btn)
+                tools_grp.add(act_row)
+            groups.append(tools_grp)
 
-        return grp
+        return groups
 
     def _build_field_row(self, plugin_id: str, field: dict[str, Any]) -> Gtk.Widget:
         key = field["key"]

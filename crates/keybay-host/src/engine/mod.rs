@@ -655,6 +655,68 @@ impl KeybayEngine {
         }
     }
 
+    pub fn invoke_custom_action(
+        &self,
+        plugin_id: &str,
+        action_id: &str,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let req = serde_json::json!({
+            "action_id": action_id,
+            "payload": payload,
+        })
+        .to_string();
+
+        // 1) Try already-loaded native service instance in the active generation.
+        let active_opt = self.generation.read().expect("gen lock poisoned").clone();
+        if let Some(active_gen) = active_opt.as_ref() {
+            let prefix = plugin_id.split('.').next().unwrap_or(plugin_id);
+            let inst_opt = active_gen
+                .native_services
+                .get(plugin_id)
+                .or_else(|| active_gen.native_services.get(prefix))
+                .cloned();
+            if let Some(inst) = inst_opt {
+                let raw = inst.call(plugin_id, "custom_action", &req)?;
+                return Ok(serde_json::from_str(&raw)
+                    .unwrap_or_else(|_| serde_json::json!({ "message": raw })));
+            }
+        }
+
+        // 2) Fallback: locate external native module in discovered modules and invoke directly.
+        let native_index = self.index_external_native_plugins();
+        if let Some(entry) = native_index.get(plugin_id) {
+            let cfg = active_opt
+                .as_ref()
+                .map(|g| g.config.clone())
+                .unwrap_or_else(|| {
+                    let p = self.config_path();
+                    if p.exists()
+                        && let Ok(raw) = std::fs::read_to_string(&p)
+                        && let Ok(parsed) = KeybayConfig::parse_toml(&raw)
+                    {
+                        return parsed;
+                    }
+                    KeybayConfig::default()
+                });
+            let mut cfg_map = serde_json::Map::new();
+            for meta in &entry.lib.manifest.plugins {
+                let user_cfg = cfg.plugin_json_config(&meta.id);
+                let validated =
+                    keybay_kernel::validate_and_fill_defaults(&meta.config_schema, &user_cfg)?;
+                cfg_map.insert(meta.id.clone(), validated);
+            }
+            let inst = entry
+                .lib
+                .instantiate(&serde_json::Value::Object(cfg_map).to_string())?;
+            let raw = inst.call(plugin_id, "custom_action", &req)?;
+            return Ok(serde_json::from_str(&raw)
+                .unwrap_or_else(|_| serde_json::json!({ "message": raw })));
+        }
+
+        anyhow::bail!("plugin '{plugin_id}' does not support custom action '{action_id}'")
+    }
+
     fn current_generation(&self) -> Result<Arc<LoadedGeneration>> {
         self.generation
             .read()

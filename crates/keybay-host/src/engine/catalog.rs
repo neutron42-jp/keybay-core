@@ -221,7 +221,7 @@ impl KeybayEngine {
         out
     }
 
-    fn load_native_library(&self, path: &Path) -> Result<Arc<NativeModuleLibrary>> {
+    pub(super) fn load_native_library(&self, path: &Path) -> Result<Arc<NativeModuleLibrary>> {
         if let Some(existing) = self
             .native_libs
             .lock()

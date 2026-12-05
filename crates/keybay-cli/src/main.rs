@@ -46,6 +46,16 @@ enum Command {
         /// Module directory name / slug
         name: String,
     },
+    /// Invoke a plugin custom action (online via daemon, or offline fallback)
+    Action {
+        /// Plugin ID (e.g. "mozc.converter")
+        plugin_id: String,
+        /// Custom action ID declared in plugin configSchema
+        action_id: String,
+        /// Optional JSON payload
+        #[arg(long, default_value = "{}")]
+        payload: String,
+    },
     /// Simulate a sequence of keystrokes headlessly through all 5 slots
     TestKeys {
         /// Key sequence, e.g. "nihongo<Space><Down><Enter>"
@@ -125,6 +135,28 @@ fn main() -> Result<()> {
             } else {
                 remove_module(&default_modules_dir(), &name)?;
                 println!("{}", serde_json::json!({ "removed": name }));
+            }
+        }
+        Command::Action {
+            plugin_id,
+            action_id,
+            payload,
+        } => {
+            let payload_val: serde_json::Value = serde_json::from_str(&payload)
+                .with_context(|| "invalid JSON for --payload")?;
+            if let Ok(resp) = send_control_request(
+                &sock_path,
+                &ControlRequest::CustomAction {
+                    plugin_id: plugin_id.clone(),
+                    action_id: action_id.clone(),
+                    payload: payload_val.clone(),
+                },
+            ) {
+                print_resp(resp)?;
+            } else {
+                let engine = KeybayEngine::new(cfg_dir, None)?;
+                let res = engine.invoke_custom_action(&plugin_id, &action_id, &payload_val)?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
             }
         }
         Command::TestKeys { keys } => {

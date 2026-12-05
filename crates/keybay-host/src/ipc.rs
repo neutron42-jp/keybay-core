@@ -26,6 +26,12 @@ pub enum ControlRequest {
     RemoveModule {
         name: String,
     },
+    CustomAction {
+        plugin_id: String,
+        action_id: String,
+        #[serde(default)]
+        payload: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -134,6 +140,16 @@ async fn handle_client(engine: Arc<KeybayEngine>, stream: UnixStream) -> Result<
                 Ok(()) => ControlResponse::Ok {
                     data: serde_json::json!({ "removed": name }),
                 },
+                Err(e) => ControlResponse::Err {
+                    message: e.to_string(),
+                },
+            },
+            Ok(ControlRequest::CustomAction {
+                plugin_id,
+                action_id,
+                payload,
+            }) => match engine.invoke_custom_action(&plugin_id, &action_id, &payload) {
+                Ok(data) => ControlResponse::Ok { data },
                 Err(e) => ControlResponse::Err {
                     message: e.to_string(),
                 },

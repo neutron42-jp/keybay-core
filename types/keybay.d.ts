@@ -50,6 +50,12 @@ export interface Candidate {
   id?: number | null;
 }
 
+export interface ReadingPreview {
+  before: string;
+  focus: string;
+  after: string;
+}
+
 export interface CandidatePagingInfo {
   total_count?: number | null;
   page_offset: number;
@@ -57,6 +63,8 @@ export interface CandidatePagingInfo {
   has_next?: boolean | null;
   footer_label?: string | null;
   unfocused?: boolean;
+  selection_labels?: string[];
+  numbered?: boolean | null;
 }
 
 export interface StateSnapshot {
@@ -73,6 +81,11 @@ export interface StateSnapshot {
   selected_candidate: number[];
   page_size: number;
   candidate_paging?: CandidatePagingInfo | null;
+  reading_preview?: ReadingPreview | null;
+  typed_keys?: string | null;
+  prompt_hint?: string | null;
+  candidate_meaning?: string | null;
+  mode_popup_ms?: number | null;
   surrounding_text?: string | null;
   surrounding_cursor: number;
   custom_data: Record<string, unknown>;

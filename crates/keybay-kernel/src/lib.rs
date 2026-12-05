@@ -18,6 +18,6 @@ pub use slots::{
     StyledSpan,
 };
 pub use state::{
-    CandidatePagingInfo, InputMode, Intent, SessionPhase, SessionState, StateSnapshot,
-    TranslitTarget,
+    CandidatePagingInfo, InputMode, Intent, ReadingPreview, SessionPhase, SessionState,
+    StateSnapshot, TranslitTarget,
 };

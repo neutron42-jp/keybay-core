@@ -106,6 +106,16 @@ pub enum Intent {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadingPreview {
+    #[serde(default)]
+    pub before: String,
+    #[serde(default)]
+    pub focus: String,
+    #[serde(default)]
+    pub after: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidatePagingInfo {
     pub total_count: Option<u32>,
     pub page_offset: u32,
@@ -114,6 +124,10 @@ pub struct CandidatePagingInfo {
     pub footer_label: Option<String>,
     #[serde(default)]
     pub unfocused: bool,
+    #[serde(default)]
+    pub selection_labels: Vec<String>,
+    #[serde(default)]
+    pub numbered: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,7 +145,18 @@ pub struct SessionState {
     pub segment_candidates: Vec<Vec<Candidate>>,
     pub selected_candidate: Vec<usize>,
     pub page_size: usize,
+    #[serde(default)]
     pub candidate_paging: Option<CandidatePagingInfo>,
+    #[serde(default)]
+    pub reading_preview: Option<ReadingPreview>,
+    #[serde(default)]
+    pub typed_keys: Option<String>,
+    #[serde(default)]
+    pub prompt_hint: Option<String>,
+    #[serde(default)]
+    pub candidate_meaning: Option<String>,
+    #[serde(default)]
+    pub mode_popup_ms: Option<u32>,
     pub surrounding_text: Option<String>,
     pub surrounding_cursor: u32,
     pub surrounding_anchor: u32,
@@ -159,6 +184,11 @@ impl SessionState {
             selected_candidate: Vec::new(),
             page_size: 9,
             candidate_paging: None,
+            reading_preview: None,
+            typed_keys: None,
+            prompt_hint: None,
+            candidate_meaning: None,
+            mode_popup_ms: None,
             surrounding_text: None,
             surrounding_cursor: 0,
             surrounding_anchor: 0,
@@ -177,6 +207,10 @@ impl SessionState {
         self.segment_candidates.clear();
         self.selected_candidate.clear();
         self.candidate_paging = None;
+        self.reading_preview = None;
+        self.typed_keys = None;
+        self.prompt_hint = None;
+        self.candidate_meaning = None;
     }
 
     pub fn snapshot(&self) -> StateSnapshot {
@@ -194,6 +228,11 @@ impl SessionState {
             selected_candidate: self.selected_candidate.clone(),
             page_size: self.page_size,
             candidate_paging: self.candidate_paging.clone(),
+            reading_preview: self.reading_preview.clone(),
+            typed_keys: self.typed_keys.clone(),
+            prompt_hint: self.prompt_hint.clone(),
+            candidate_meaning: self.candidate_meaning.clone(),
+            mode_popup_ms: self.mode_popup_ms,
             surrounding_text: self.surrounding_text.clone(),
             surrounding_cursor: self.surrounding_cursor,
             custom_data: self.custom_data.clone(),
@@ -220,6 +259,16 @@ pub struct StateSnapshot {
     pub page_size: usize,
     #[serde(default)]
     pub candidate_paging: Option<CandidatePagingInfo>,
+    #[serde(default)]
+    pub reading_preview: Option<ReadingPreview>,
+    #[serde(default)]
+    pub typed_keys: Option<String>,
+    #[serde(default)]
+    pub prompt_hint: Option<String>,
+    #[serde(default)]
+    pub candidate_meaning: Option<String>,
+    #[serde(default)]
+    pub mode_popup_ms: Option<u32>,
     pub surrounding_text: Option<String>,
     pub surrounding_cursor: u32,
     pub custom_data: serde_json::Value,

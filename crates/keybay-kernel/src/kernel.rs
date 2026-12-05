@@ -49,6 +49,7 @@ impl Kernel {
         let mut last_deletion: Option<DeletionRange> = None;
         let mut any_consumed = false;
         let prev_mode = state.mode.clone();
+        state.mode_popup_ms = None;
         let mode_intent = intents.iter().any(|i| {
             matches!(
                 i,

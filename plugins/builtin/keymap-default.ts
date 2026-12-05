@@ -13,6 +13,7 @@ const KEYSYM = {
   Down: 0xff54,
   PageUp: 0xff55,
   PageDown: 0xff56,
+  End: 0xff57,
   ShiftL: 0xffe1,
   ShiftR: 0xffe2,
   Space: 0x0020,
@@ -252,6 +253,22 @@ export function apply(ctx: HostContext): KeymapPlugin {
         }
         if (sym === KEYSYM.PageDown) {
           return { type: 'Consumed', intents: [{ type: 'NextPage' }] };
+        }
+        if (sym === KEYSYM.Home) {
+          return {
+            type: 'Consumed',
+            intents: [
+              { type: state.phase === 'Converting' ? 'FocusFirstSegment' : 'CursorHome' },
+            ],
+          };
+        }
+        if (sym === KEYSYM.End) {
+          return {
+            type: 'Consumed',
+            intents: [
+              { type: state.phase === 'Converting' ? 'FocusLastSegment' : 'CursorEnd' },
+            ],
+          };
         }
         if (sym === KEYSYM.Left) {
           if (state.phase === 'Converting') {

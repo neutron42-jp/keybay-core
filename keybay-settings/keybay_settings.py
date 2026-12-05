@@ -203,9 +203,10 @@ def load_config_toml(config_path: Path) -> dict[str, Any]:
         }
     with config_path.open("rb") as f:
         data = tomllib.load(f)
-    data.setdefault("slots", {})
-    for k, v in DEFAULT_SLOTS.items():
-        data["slots"].setdefault(k, v)
+    raw_slots = data.get("slots", {})
+    if not isinstance(raw_slots, dict):
+        raw_slots = {}
+    data["slots"] = {k: raw_slots.get(k, v) for k, v in DEFAULT_SLOTS.items()}
     data.setdefault("runtime", {})
     data.setdefault("plugins", {})
     return data

@@ -1,0 +1,20 @@
+[package]
+name = "keybay-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+keybay-kernel = { path = "../keybay-kernel" }
+
+[dev-dependencies]
+wit-component = "0.264"
+wit-parser = "0.264"
+wat.workspace = true

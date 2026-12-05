@@ -1,0 +1,7 @@
+[InputMethod]
+Name=Keybay
+Icon=fcitx-keybay
+Label=Keybay
+LangCode=ja
+Addon=keybay
+Configurable=True

@@ -1,0 +1,12 @@
+# Default standalone Keybay Core preset (no external modules required).
+
+[slots]
+keymap = "builtin.keymap-default"
+preedit = "builtin.preedit-romaji"
+segmenter = "builtin.segmenter-basic"
+converter = "builtin.converter-basic"
+layout = "builtin.layout-dynamic"
+
+[runtime]
+log_session_jsonl = false
+wasm_timeout_ms = 50

@@ -1,0 +1,136 @@
+package keybay:ime@0.1.0;
+
+interface types {
+    enum slot-kind {
+        keymap,
+        preedit,
+        segmenter,
+        converter,
+        layout,
+    }
+
+    enum log-level {
+        trace,
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    record preedit-buffer {
+        raw: string,
+        text: string,
+        cursor-char: u32,
+    }
+
+    variant preedit-op {
+        insert-char(string),
+        backspace,
+        delete,
+        move-cursor(s32),
+        commit-raw,
+        clear,
+    }
+
+    record segment {
+        reading: string,
+        start-byte: u32,
+        end-byte: u32,
+        locked: bool,
+    }
+
+    record candidate {
+        text: string,
+        reading: string,
+        comment: option<string>,
+        source: string,
+        score: f32,
+    }
+
+    record convert-request {
+        segments: list<segment>,
+        active-segment: u32,
+        surrounding-text: option<string>,
+        surrounding-cursor: u32,
+        epoch: u64,
+        is-suggest: bool,
+    }
+
+    record segment-candidates {
+        candidates: list<candidate>,
+    }
+
+    record convert-output {
+        segment-candidates: list<segment-candidates>,
+        async-pending: bool,
+    }
+
+    record committed-segment {
+        reading: string,
+        surface: string,
+    }
+
+    record plugin-manifest {
+        id: string,
+        name: string,
+        version: string,
+        provides: list<slot-kind>,
+        config-schema-json: string,
+    }
+}
+
+interface host {
+    use types.{log-level, candidate};
+
+    log: func(level: log-level, message: string);
+    get-config-json: func() -> string;
+    native-call: func(service: string, method: string, payload: list<u8>) -> result<list<u8>, string>;
+    emit-async-candidates: func(epoch: u64, segment-idx: u32, candidates: list<candidate>, replace: bool) -> result<_, string>;
+}
+
+interface lifecycle {
+    use types.{plugin-manifest};
+    manifest: func() -> plugin-manifest;
+}
+
+interface preedit {
+    use types.{preedit-buffer, preedit-op};
+    apply-edit: func(state: preedit-buffer, op: preedit-op) -> result<preedit-buffer, string>;
+}
+
+interface segmenter {
+    use types.{segment};
+    split: func(text: string, cursor-byte: u32, locked-splits: list<u32>) -> result<list<segment>, string>;
+}
+
+interface converter {
+    use types.{convert-request, convert-output, committed-segment};
+    convert: func(req: convert-request) -> result<convert-output, string>;
+    on-commit: func(committed: list<committed-segment>) -> result<_, string>;
+}
+
+world preedit-plugin {
+    import host;
+    export lifecycle;
+    export preedit;
+}
+
+world segmenter-plugin {
+    import host;
+    export lifecycle;
+    export segmenter;
+}
+
+world converter-plugin {
+    import host;
+    export lifecycle;
+    export converter;
+}
+
+world keybay-plugin {
+    import host;
+    export lifecycle;
+    export preedit;
+    export segmenter;
+    export converter;
+}

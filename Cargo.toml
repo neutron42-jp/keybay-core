@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/keybay-kernel",
+    "crates/keybay-wasm",
+    "crates/keybay-js",
+    "crates/keybay-host",
+    "crates/keybay-ffi",
+    "crates/keybay-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+notify = "9.0"
+rquickjs = { version = "0.15", features = ["bindgen", "loader", "classes", "array-buffer", "macro"] }
+wasmtime = { version = "51.0", features = ["component-model", "wat"] }
+wasmtime-wasi = "51.0"
+wat = "1.264"
+oxc_allocator = "0.161"
+oxc_parser = "0.161"
+oxc_transformer = "0.161"
+oxc_semantic = "0.161"
+oxc_codegen = "0.161"
+oxc_span = "0.161"
+clap = { version = "4.6", features = ["derive"] }
+libc = "0.2"

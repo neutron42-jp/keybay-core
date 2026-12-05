@@ -1,0 +1,18 @@
+[package]
+name = "keybay-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "keybay_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+keybay-kernel = { path = "../keybay-kernel" }
+keybay-host = { path = "../keybay-host" }

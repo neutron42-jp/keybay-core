@@ -485,6 +485,7 @@ impl ConverterSlot for WasmSlotAdapter {
                     .map(|sc| sc.candidates.into_iter().map(from_wit_candidate).collect())
                     .collect(),
                 async_pending: out.async_pending,
+                ..Default::default()
             }),
             Ok(Err(msg)) => bail!("{msg}"),
             Err(err) => {
@@ -540,6 +541,7 @@ fn from_wit_candidate(c: wit_types::Candidate) -> Candidate {
         text: c.text,
         reading: c.reading,
         comment: c.comment,
+        meaning: None,
         source: c.source,
         score: c.score,
         id: None,

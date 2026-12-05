@@ -230,7 +230,19 @@ export interface ConverterPlugin {
     surrounding_cursor: number;
     epoch: number;
     is_suggest: boolean;
-  }): { segment_candidates: Candidate[][]; async_pending?: boolean };
+  }): {
+    segment_candidates: Candidate[][];
+    async_pending?: boolean;
+    candidate_paging?: CandidatePagingInfo | null;
+    preedit_spans?: StyledSpan[] | null;
+    preedit_cursor_byte?: number | null;
+    live_commit_text?: string | null;
+    reading_preview?: ReadingPreview | null;
+    typed_keys?: string | null;
+    prompt_hint?: string | null;
+    candidate_meaning?: string | null;
+    page_size?: number | null;
+  };
   onCommit?(committed: { reading: string; surface: string }[]): void;
 }
 

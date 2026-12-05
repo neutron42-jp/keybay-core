@@ -265,7 +265,12 @@ void KeybayState::applySnapshot(KeybayRenderSnapshot *snap) {
     }
 
     if (snap->candidates.present && snap->candidates.item_count > 0) {
-        if (snap->candidates.has_total_count) {
+        const bool server_sliced_page =
+            snap->candidates.has_total_count &&
+            snap->candidates.total_count > snap->candidates.item_count &&
+            snap->candidates.page_size > 0 &&
+            snap->candidates.item_count <= snap->candidates.page_size;
+        if (server_sliced_page) {
             panel.setCandidateList(std::make_unique<KeybayPagedCandidateList>(
                 snap->candidates, this));
         } else {

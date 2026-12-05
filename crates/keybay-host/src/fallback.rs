@@ -121,6 +121,7 @@ impl ConverterSlot for FallbackConverter {
                     text: s.reading.clone(),
                     reading: s.reading.clone(),
                     comment: None,
+                    meaning: None,
                     source: "fallback".to_string(),
                     score: 0.1,
                     id: None,
@@ -130,6 +131,7 @@ impl ConverterSlot for FallbackConverter {
         Ok(ConvertOutput {
             segment_candidates,
             async_pending: false,
+            ..Default::default()
         })
     }
 }

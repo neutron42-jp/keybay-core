@@ -3,11 +3,12 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use crate::slots::{
-    CommittedSegment, ConvertRequest, ConverterSlot, DeletionRange, KeymapAction, KeymapSlot,
-    LayoutSlot, PreeditOp, PreeditSlot, RawKeyEvent, RenderSnapshot, Segment, SegmenterSlot,
-    SessionIntentContext,
+    Candidate, CommittedSegment, ConvertRequest, ConverterSlot, DeletionRange, KeymapAction,
+    KeymapSlot, LayoutSlot, PreeditBuffer, PreeditOp, PreeditSlot, RawKeyEvent, RenderSnapshot,
+    Segment, SegmenterSlot, SessionIntentContext, StyledSpan,
 };
 use crate::state::{InputMode, Intent, SessionPhase, SessionState};
+use crate::translit::{to_hiragana, transliterate_text};
 
 #[derive(Clone)]
 pub struct ActiveSlots {
@@ -178,6 +179,17 @@ impl Kernel {
                 if state.phase == SessionPhase::Converting {
                     auto_commit = Self::commit_all_internal(slots, state)?;
                 }
+                Self::clear_translit_cache(state);
+                let at_end = state.preedit.cursor_char >= state.preedit.text.chars().count();
+                let was_empty = state.preedit.text.is_empty() && state.preedit.raw.is_empty();
+                if at_end && text.is_ascii() && (was_empty || state.typed_keys.is_some()) {
+                    match &mut state.typed_keys {
+                        Some(k) => k.push_str(text),
+                        None => state.typed_keys = Some(text.clone()),
+                    }
+                } else {
+                    state.typed_keys = None;
+                }
                 let updated = slots
                     .preedit
                     .apply_edit(&state.preedit, PreeditOp::InsertChar(text.clone()))?;
@@ -193,9 +205,19 @@ impl Kernel {
             }
             Intent::Backspace => {
                 state.epoch += 1;
+                Self::clear_translit_cache(state);
                 if state.phase == SessionPhase::Converting {
                     state.phase = SessionPhase::Composing;
                     state.locked_splits.clear();
+                }
+                let had_raw = !state.preedit.raw.is_empty();
+                let at_end = state.preedit.cursor_char >= state.preedit.text.chars().count();
+                if had_raw && at_end {
+                    if let Some(k) = &mut state.typed_keys {
+                        k.pop();
+                    }
+                } else {
+                    state.typed_keys = None;
                 }
                 let updated = slots
                     .preedit
@@ -211,6 +233,8 @@ impl Kernel {
             }
             Intent::Delete => {
                 state.epoch += 1;
+                Self::clear_translit_cache(state);
+                state.typed_keys = None;
                 if state.phase == SessionPhase::Converting {
                     state.phase = SessionPhase::Composing;
                     state.locked_splits.clear();
@@ -254,9 +278,50 @@ impl Kernel {
                 Self::resegment_and_suggest(slots, state)?;
                 Ok(None)
             }
-            Intent::StartConvert | Intent::PredictAndConvert => {
+            Intent::StartConvert => {
                 state.epoch += 1;
                 if state.preedit.text.is_empty() && state.preedit.raw.is_empty() {
+                    return Ok(None);
+                }
+                if !state.preedit.raw.is_empty() {
+                    state.preedit = slots
+                        .preedit
+                        .apply_edit(&state.preedit, PreeditOp::CommitRaw)?;
+                }
+                state.phase = SessionPhase::Converting;
+                Self::resegment_and_convert(slots, state, false)?;
+                Ok(None)
+            }
+            Intent::PredictAndConvert => {
+                state.epoch += 1;
+                if state.preedit.text.is_empty() && state.preedit.raw.is_empty() {
+                    return Ok(None);
+                }
+                if state.phase == SessionPhase::Composing
+                    && state.preedit.raw.is_empty()
+                    && state
+                        .candidate_paging
+                        .as_ref()
+                        .is_some_and(|p| p.unfocused)
+                    && let Some(cands) = state
+                        .segment_candidates
+                        .get(state.active_segment)
+                        .filter(|c| !c.is_empty())
+                        .cloned()
+                {
+                    let full = state.preedit.text.clone();
+                    state.phase = SessionPhase::Converting;
+                    state.segments = vec![Segment {
+                        reading: full.clone(),
+                        start_byte: 0,
+                        end_byte: full.len(),
+                        locked: false,
+                    }];
+                    state.active_segment = 0;
+                    state.segment_candidates = vec![cands];
+                    state.selected_candidate = vec![0];
+                    state.prompt_hint = None;
+                    Self::refresh_converting_preview(state);
                     return Ok(None);
                 }
                 if !state.preedit.raw.is_empty() {
@@ -279,6 +344,7 @@ impl Kernel {
                     let sel = &mut state.selected_candidate[state.active_segment];
                     *sel = (*sel + 1) % cands.len();
                 }
+                Self::refresh_converting_preview(state);
                 Ok(None)
             }
             Intent::PrevCandidate => {
@@ -292,15 +358,33 @@ impl Kernel {
                     let sel = &mut state.selected_candidate[state.active_segment];
                     *sel = if *sel == 0 { cands.len() - 1 } else { *sel - 1 };
                 }
+                Self::refresh_converting_preview(state);
                 Ok(None)
             }
-            Intent::SelectCandidate { index: _ } | Intent::SelectCandidateById { id: _ } => {
-                if let Intent::SelectCandidate { index } = intent {
-                    state.epoch += 1;
-                    if let Some(cands) = state.segment_candidates.get(state.active_segment)
-                        && *index < cands.len()
-                    {
-                        state.selected_candidate[state.active_segment] = *index;
+            Intent::SelectCandidate { index } => {
+                state.epoch += 1;
+                if let Some(cands) = state.segment_candidates.get(state.active_segment)
+                    && *index < cands.len()
+                {
+                    state.phase = SessionPhase::Converting;
+                    state.selected_candidate[state.active_segment] = *index;
+                    Self::refresh_converting_preview(state);
+                }
+                Ok(None)
+            }
+            Intent::SelectCandidateById { id } => {
+                state.epoch += 1;
+                if let Some(cands) = state.segment_candidates.get(state.active_segment)
+                    && !cands.is_empty()
+                {
+                    let target = cands
+                        .iter()
+                        .position(|c| c.id == Some(*id))
+                        .or_else(|| usize::try_from(*id).ok().filter(|&i| i < cands.len()));
+                    if let Some(idx) = target {
+                        state.phase = SessionPhase::Converting;
+                        state.selected_candidate[state.active_segment] = idx;
+                        Self::refresh_converting_preview(state);
                     }
                 }
                 Ok(None)
@@ -310,12 +394,18 @@ impl Kernel {
                 if let Some(cands) = state.segment_candidates.get(state.active_segment)
                     && !cands.is_empty()
                 {
-                    let cur = state.selected_candidate[state.active_segment];
+                    let cur = *state.selected_candidate.get(state.active_segment).unwrap_or(&0);
                     let ps = state.page_size.max(1);
-                    let page_start = (cur / ps) * ps;
+                    let page_start = if state.phase == SessionPhase::Converting {
+                        (cur / ps) * ps
+                    } else {
+                        0
+                    };
                     let target = page_start + *page_index;
                     if target < cands.len() {
+                        state.phase = SessionPhase::Converting;
                         state.selected_candidate[state.active_segment] = target;
+                        Self::refresh_converting_preview(state);
                     }
                 }
                 Ok(None)
@@ -330,6 +420,7 @@ impl Kernel {
                     let next = ((cur / ps) + 1) * ps;
                     state.selected_candidate[state.active_segment] =
                         if next < cands.len() { next } else { 0 };
+                    Self::refresh_converting_preview(state);
                 }
                 Ok(None)
             }
@@ -347,6 +438,7 @@ impl Kernel {
                         let last_page = ((cands.len() - 1) / ps) * ps;
                         state.selected_candidate[state.active_segment] = last_page;
                     }
+                    Self::refresh_converting_preview(state);
                 }
                 Ok(None)
             }
@@ -358,16 +450,19 @@ impl Kernel {
                 let len = state.segments.len() as isize;
                 let next = (state.active_segment as isize + *delta as isize).rem_euclid(len);
                 state.active_segment = next as usize;
+                Self::refresh_converting_preview(state);
                 Ok(None)
             }
             Intent::FocusFirstSegment => {
                 state.epoch += 1;
                 state.active_segment = 0;
+                Self::refresh_converting_preview(state);
                 Ok(None)
             }
             Intent::FocusLastSegment => {
                 state.epoch += 1;
                 state.active_segment = state.segments.len().saturating_sub(1);
+                Self::refresh_converting_preview(state);
                 Ok(None)
             }
             Intent::ResizeSegment { delta } => {
@@ -413,7 +508,80 @@ impl Kernel {
                 state.clear_composition();
                 Ok(None)
             }
-            Intent::Undo | Intent::Reconvert | Intent::Transliterate { .. } => Ok(None),
+            Intent::Transliterate { target } => {
+                state.epoch += 1;
+                if state.preedit.text.is_empty() && state.preedit.raw.is_empty() {
+                    return Ok(None);
+                }
+                if !state.preedit.raw.is_empty() {
+                    state.preedit = slots
+                        .preedit
+                        .apply_edit(&state.preedit, PreeditOp::CommitRaw)?;
+                }
+                if state.phase == SessionPhase::Converting
+                    && !state.segments.is_empty()
+                    && state.active_segment < state.segments.len()
+                {
+                    let seg = state.segments[state.active_segment].clone();
+                    let source_hira = to_hiragana(&seg.reading);
+                    let source_ascii = if state.segments.len() == 1 {
+                        state.typed_keys.as_deref()
+                    } else {
+                        None
+                    };
+                    let converted = transliterate_text(&source_hira, source_ascii, *target);
+                    let cands = &mut state.segment_candidates[state.active_segment];
+                    if let Some(pos) = cands.iter().position(|c| c.text == converted) {
+                        state.selected_candidate[state.active_segment] = pos;
+                    } else {
+                        cands.insert(
+                            0,
+                            Candidate {
+                                text: converted,
+                                reading: seg.reading,
+                                comment: None,
+                                meaning: None,
+                                source: "translit".into(),
+                                score: 1.0,
+                                id: None,
+                            },
+                        );
+                        state.selected_candidate[state.active_segment] = 0;
+                    }
+                    Self::refresh_converting_preview(state);
+                } else {
+                    let orig_hira = Self::ensure_translit_source_hira(state);
+                    let orig_ascii = Self::ensure_translit_source_ascii(state);
+                    let converted =
+                        transliterate_text(&orig_hira, orig_ascii.as_deref(), *target);
+                    let char_len = converted.chars().count();
+                    let byte_len = converted.len();
+                    state.phase = SessionPhase::Composing;
+                    state.preedit = PreeditBuffer {
+                        raw: String::new(),
+                        text: converted.clone(),
+                        cursor_char: char_len,
+                    };
+                    state.preedit_spans = None;
+                    state.preedit_cursor_byte = None;
+                    state.live_commit_text = None;
+                    state.segments = vec![Segment {
+                        reading: converted,
+                        start_byte: 0,
+                        end_byte: byte_len,
+                        locked: false,
+                    }];
+                    state.active_segment = 0;
+                    state.segment_candidates.clear();
+                    state.selected_candidate.clear();
+                    state.candidate_paging = None;
+                    state.reading_preview = None;
+                    state.prompt_hint = None;
+                    state.candidate_meaning = None;
+                }
+                Ok(None)
+            }
+            Intent::Undo | Intent::Reconvert => Ok(None),
             Intent::MergeAsyncCandidates {
                 epoch,
                 segment_idx,
@@ -489,6 +657,7 @@ impl Kernel {
             surrounding_cursor: state.surrounding_cursor,
             epoch: state.epoch,
             is_suggest,
+            mode: state.mode.clone(),
         };
         let out = slots.converter.convert(&req)?;
         let seg_count = segments.len();
@@ -496,7 +665,143 @@ impl Kernel {
         state.segment_candidates = out.segment_candidates;
         state.segment_candidates.resize_with(seg_count, Vec::new);
         state.selected_candidate = vec![0; seg_count];
+
+        state.candidate_paging = out.candidate_paging;
+        state.reading_preview = out.reading_preview;
+        if out.typed_keys.is_some() {
+            state.typed_keys = out.typed_keys;
+        }
+        state.prompt_hint = out.prompt_hint;
+        state.live_commit_text = out.live_commit_text;
+        if let Some(ps) = out.page_size {
+            state.page_size = ps.clamp(1, 9);
+        }
+        state.candidate_meaning = out.candidate_meaning.or_else(|| {
+            (state.phase == SessionPhase::Converting)
+                .then(|| Self::focused_candidate_meaning(state))
+                .flatten()
+        });
+
+        let cursor_at_end = state.preedit.cursor_char >= state.preedit.text.chars().count();
+        if let Some(mut spans) = out.preedit_spans
+            && cursor_at_end
+        {
+            let mut cursor_byte = out
+                .preedit_cursor_byte
+                .unwrap_or_else(|| spans.iter().map(|s| s.text.len()).sum());
+            if !state.preedit.raw.is_empty() && state.phase == SessionPhase::Composing {
+                cursor_byte += state.preedit.raw.len();
+                spans.push(StyledSpan {
+                    text: state.preedit.raw.clone(),
+                    highlight: false,
+                    underline: true,
+                });
+            }
+            state.preedit_spans = Some(spans);
+            state.preedit_cursor_byte = Some(cursor_byte);
+        } else {
+            state.preedit_spans = None;
+            state.preedit_cursor_byte = None;
+        }
         Ok(())
+    }
+
+    fn focused_candidate_meaning(state: &SessionState) -> Option<String> {
+        let cands = state.segment_candidates.get(state.active_segment)?;
+        let &sel = state.selected_candidate.get(state.active_segment)?;
+        let chosen = cands.get(sel)?;
+        if chosen.meaning.is_some() {
+            return chosen.meaning.clone();
+        }
+        // Preserve converter meaning notes passed in `comment` while avoiding
+        // repeating short bracketed inline tags such as `[環境依存]` in AuxDown.
+        chosen.comment.as_ref().and_then(|c| {
+            let trimmed = c.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                None
+            } else {
+                Some(c.clone())
+            }
+        })
+    }
+
+    fn refresh_converting_preview(state: &mut SessionState) {
+        if state.phase == SessionPhase::Converting
+            && let Some(p) = &mut state.candidate_paging
+        {
+            p.unfocused = false;
+            if p.total_count.is_some()
+                && let Some(cands) = state.segment_candidates.get(state.active_segment)
+            {
+                p.total_count = Some(cands.len() as u32);
+            }
+        }
+        if state.segments.len() == 1
+            && let Some(seg) = state.segments.first()
+            && let Some(cands) = state.segment_candidates.first()
+            && let Some(&sel) = state.selected_candidate.first()
+            && let Some(chosen) = cands.get(sel)
+            && !chosen.reading.is_empty()
+            && chosen.reading.len() < seg.reading.len()
+            && seg.reading.starts_with(&chosen.reading)
+            && seg.reading.is_char_boundary(chosen.reading.len())
+        {
+            let tail = &seg.reading[chosen.reading.len()..];
+            let cursor_byte = chosen.text.len() + tail.len();
+            state.preedit_spans = Some(vec![
+                StyledSpan {
+                    text: chosen.text.clone(),
+                    highlight: true,
+                    underline: false,
+                },
+                StyledSpan {
+                    text: tail.to_string(),
+                    highlight: false,
+                    underline: true,
+                },
+            ]);
+            state.preedit_cursor_byte = Some(cursor_byte);
+            state.candidate_meaning = Self::focused_candidate_meaning(state);
+            return;
+        }
+        state.preedit_spans = None;
+        state.preedit_cursor_byte = None;
+        state.candidate_meaning = Self::focused_candidate_meaning(state);
+    }
+
+    fn clear_translit_cache(state: &mut SessionState) {
+        if let Some(obj) = state.custom_data.as_object_mut() {
+            obj.remove("translit_hira");
+            obj.remove("translit_ascii");
+        }
+    }
+
+    fn ensure_translit_source_hira(state: &mut SessionState) -> String {
+        if let Some(existing) = state
+            .custom_data
+            .get("translit_hira")
+            .and_then(|v| v.as_str())
+        {
+            return existing.to_string();
+        }
+        let hira = to_hiragana(&state.preedit.text);
+        if let Some(obj) = state.custom_data.as_object_mut() {
+            obj.insert("translit_hira".into(), serde_json::json!(hira));
+        }
+        hira
+    }
+
+    fn ensure_translit_source_ascii(state: &mut SessionState) -> Option<String> {
+        if let Some(v) = state.custom_data.get("translit_ascii") {
+            return v.as_str().map(ToOwned::to_owned);
+        }
+        let ascii = state.typed_keys.clone();
+        if let Some(obj) = state.custom_data.as_object_mut() {
+            if let Some(ref a) = ascii {
+                obj.insert("translit_ascii".into(), serde_json::json!(a));
+            }
+        }
+        ascii
     }
 
     fn resize_active_segment(
@@ -552,7 +857,41 @@ impl Kernel {
             state.preedit = slots
                 .preedit
                 .apply_edit(&state.preedit, PreeditOp::CommitRaw)?;
+            let is_suggest = state.phase == SessionPhase::Composing;
+            Self::resegment_and_convert(slots, state, is_suggest)?;
+        }
+
+        if state.phase == SessionPhase::Converting
+            && state.segments.len() == 1
+            && let Some(seg) = state.segments.first().cloned()
+            && let Some(chosen) = state
+                .segment_candidates
+                .first()
+                .and_then(|c| {
+                    let idx = *state.selected_candidate.first().unwrap_or(&0);
+                    c.get(idx)
+                })
+                .cloned()
+            && !chosen.reading.is_empty()
+            && chosen.reading.len() < seg.reading.len()
+            && seg.reading.starts_with(&chosen.reading)
+            && seg.reading.is_char_boundary(chosen.reading.len())
+        {
+            slots.converter.on_commit(&[CommittedSegment {
+                reading: chosen.reading.clone(),
+                surface: chosen.text.clone(),
+            }])?;
+            let rem = seg.reading[chosen.reading.len()..].to_string();
+            let rem_chars = rem.chars().count();
+            state.preedit = PreeditBuffer {
+                raw: String::new(),
+                text: rem,
+                cursor_char: rem_chars,
+            };
+            state.locked_splits.clear();
+            state.active_segment = 0;
             Self::resegment_and_convert(slots, state, false)?;
+            return Ok(Some(chosen.text));
         }
 
         let mut committed_text = String::new();
@@ -571,6 +910,14 @@ impl Kernel {
                 committed_segments.push(CommittedSegment {
                     reading: seg.reading.clone(),
                     surface,
+                });
+            }
+        } else if let Some(ref live) = state.live_commit_text {
+            committed_text = live.clone();
+            if !committed_text.is_empty() {
+                committed_segments.push(CommittedSegment {
+                    reading: state.preedit.text.clone(),
+                    surface: committed_text.clone(),
                 });
             }
         } else {
@@ -762,6 +1109,7 @@ mod tests {
                         text: "日本語".into(),
                         reading: s.reading.clone(),
                         comment: Some("名詞".into()),
+                        meaning: None,
                         source: "mock".into(),
                         score: 1.0,
                         id: None,
@@ -771,6 +1119,7 @@ mod tests {
                     text: s.reading.clone(),
                     reading: s.reading.clone(),
                     comment: None,
+                    meaning: None,
                     source: "echo".into(),
                     score: 0.1,
                     id: None,
@@ -780,6 +1129,7 @@ mod tests {
             Ok(ConvertOutput {
                 segment_candidates: seg_cands,
                 async_pending: false,
+                ..Default::default()
             })
         }
     }
@@ -886,6 +1236,7 @@ mod tests {
                     text: "Stale".into(),
                     reading: "にほんご".into(),
                     comment: None,
+                    meaning: None,
                     source: "async".into(),
                     score: 9.0,
                     id: None,
@@ -912,6 +1263,7 @@ mod tests {
                     text: "二本語".into(),
                     reading: "にほんご".into(),
                     comment: Some("async".into()),
+                    meaning: None,
                     source: "async".into(),
                     score: 0.5,
                     id: None,
@@ -936,5 +1288,181 @@ mod tests {
         let r_commit = Kernel::apply_intents(&slots, &mut session, &[Intent::CommitAll]).unwrap();
         assert_eq!(r_commit.commit_text.as_deref(), Some("にほんごを"));
         assert_eq!(session.phase, SessionPhase::Idle);
+    }
+
+    struct LiveMockPreedit;
+    impl PreeditSlot for LiveMockPreedit {
+        fn id(&self) -> &str {
+            "mock.live_preedit"
+        }
+        fn apply_edit(&self, state: &PreeditBuffer, op: PreeditOp) -> Result<PreeditBuffer> {
+            let mut next = state.clone();
+            match op {
+                PreeditOp::InsertChar(s) => {
+                    let combined = format!("{}{}", next.raw, s);
+                    match combined.as_str() {
+                        "ka" => {
+                            next.text.push('か');
+                            next.raw.clear();
+                        }
+                        "na" => {
+                            next.text.push('な');
+                            next.raw.clear();
+                        }
+                        "k" | "n" => {
+                            next.raw = combined;
+                        }
+                        _ => {
+                            next.text.push_str(&combined);
+                            next.raw.clear();
+                        }
+                    }
+                    next.cursor_char = next.text.chars().count();
+                }
+                PreeditOp::CommitRaw => {
+                    if next.raw == "n" {
+                        next.text.push('ん');
+                    } else {
+                        next.text.push_str(&next.raw);
+                    }
+                    next.raw.clear();
+                    next.cursor_char = next.text.chars().count();
+                }
+                _ => {}
+            }
+            Ok(next)
+        }
+    }
+
+    struct LiveMockConverter;
+    impl ConverterSlot for LiveMockConverter {
+        fn id(&self) -> &str {
+            "mock.live_converter"
+        }
+        fn convert(&self, req: &ConvertRequest) -> Result<ConvertOutput> {
+            let full: String = req.segments.iter().map(|s| s.reading.as_str()).collect();
+            let cands = if full == "かな" {
+                vec![vec![
+                    Candidate {
+                        text: "仮名".into(),
+                        reading: "かな".into(),
+                        comment: None,
+                        meaning: None,
+                        source: "mock".into(),
+                        score: 1.0,
+                        id: Some(10),
+                    },
+                    Candidate {
+                        text: "蚊".into(),
+                        reading: "か".into(),
+                        comment: Some("+な".into()),
+                        meaning: None,
+                        source: "mock".into(),
+                        score: 0.9,
+                        id: Some(11),
+                    },
+                ]]
+            } else {
+                req.segments
+                    .iter()
+                    .map(|s| {
+                        vec![Candidate {
+                            text: s.reading.clone(),
+                            reading: s.reading.clone(),
+                            comment: None,
+                            meaning: None,
+                            source: "mock".into(),
+                            score: 0.5,
+                            id: Some(0),
+                        }]
+                    })
+                    .collect()
+            };
+            let live = if full == "か" { "蚊" } else if full == "かな" { "仮名" } else { full.as_str() };
+            Ok(ConvertOutput {
+                segment_candidates: cands,
+                preedit_spans: Some(vec![StyledSpan {
+                    text: live.to_string(),
+                    highlight: false,
+                    underline: true,
+                }]),
+                live_commit_text: Some(live.to_string()),
+                prompt_hint: Some("Live".into()),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn open_pipeline_live_conversion_prefix_commit_and_translit() {
+        let slots = ActiveSlots {
+            keymap: Arc::new(MockKeymap),
+            preedit: Arc::new(LiveMockPreedit),
+            segmenter: Arc::new(MockSegmenter),
+            converter: Arc::new(LiveMockConverter),
+            layout: Arc::new(MockLayout),
+        };
+        let mut s = SessionState::new(9);
+
+        // Live conversion shows converted surface + pending raw consonant.
+        for ch in ["k", "a", "n"] {
+            Kernel::apply_intents(&slots, &mut s, &[Intent::InputChar { text: ch.into() }]).unwrap();
+        }
+        let spans = s.preedit_spans.as_ref().unwrap();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].text, "蚊");
+        assert_eq!(spans[1].text, "n");
+        assert_eq!(s.typed_keys.as_deref(), Some("kan"));
+
+        // Finish "a" -> "かな" live commits as "仮名".
+        Kernel::apply_intents(&slots, &mut s, &[Intent::InputChar { text: "a".into() }]).unwrap();
+        assert_eq!(s.live_commit_text.as_deref(), Some("仮名"));
+        let r_live = Kernel::apply_intents(&slots, &mut s, &[Intent::CommitAll]).unwrap();
+        assert_eq!(r_live.commit_text.as_deref(), Some("仮名"));
+        assert_eq!(s.phase, SessionPhase::Idle);
+
+        // Transliterate F7 -> F8 -> F10 -> F9 -> F6 preserves typed_keys and reading.
+        for ch in ["k", "a", "n", "a"] {
+            Kernel::apply_intents(&slots, &mut s, &[Intent::InputChar { text: ch.into() }]).unwrap();
+        }
+        Kernel::apply_intents(
+            &slots,
+            &mut s,
+            &[Intent::Transliterate { target: crate::state::TranslitTarget::Katakana }],
+        )
+        .unwrap();
+        assert_eq!(s.preedit.text, "カナ");
+        Kernel::apply_intents(
+            &slots,
+            &mut s,
+            &[Intent::Transliterate { target: crate::state::TranslitTarget::HalfKatakana }],
+        )
+        .unwrap();
+        assert_eq!(s.preedit.text, "ｶﾅ");
+        Kernel::apply_intents(
+            &slots,
+            &mut s,
+            &[Intent::Transliterate { target: crate::state::TranslitTarget::HalfAlpha }],
+        )
+        .unwrap();
+        assert_eq!(s.preedit.text, "kana");
+        Kernel::apply_intents(
+            &slots,
+            &mut s,
+            &[Intent::Transliterate { target: crate::state::TranslitTarget::Hiragana }],
+        )
+        .unwrap();
+        assert_eq!(s.preedit.text, "かな");
+
+        // Prefix candidate completion: select id 11 ("蚊", reading "か"), CommitAll keeps "な".
+        Kernel::apply_intents(&slots, &mut s, &[Intent::StartConvert]).unwrap();
+        Kernel::apply_intents(&slots, &mut s, &[Intent::SelectCandidateById { id: 11 }]).unwrap();
+        let spans_prefix = s.preedit_spans.as_ref().unwrap();
+        assert_eq!(spans_prefix[0].text, "蚊");
+        assert_eq!(spans_prefix[1].text, "な");
+        let r_prefix = Kernel::apply_intents(&slots, &mut s, &[Intent::CommitAll]).unwrap();
+        assert_eq!(r_prefix.commit_text.as_deref(), Some("蚊"));
+        assert_eq!(s.preedit.text, "な");
+        assert_eq!(s.phase, SessionPhase::Converting);
     }
 }

@@ -2,7 +2,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::config::ConfigSchema;
-use crate::state::{Intent, SessionState, StateSnapshot};
+use crate::state::{CandidatePagingInfo, InputMode, Intent, ReadingPreview, SessionState, StateSnapshot};
 
 /// The 5 strictly single-active capability slots of Keybay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -88,13 +88,15 @@ pub struct Candidate {
     pub text: String,
     pub reading: String,
     pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meaning: Option<String>,
     pub source: String,
     pub score: f32,
     #[serde(default)]
     pub id: Option<i32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConvertRequest {
     pub segments: Vec<Segment>,
     pub active_segment: usize,
@@ -102,6 +104,8 @@ pub struct ConvertRequest {
     pub surrounding_cursor: u32,
     pub epoch: u64,
     pub is_suggest: bool,
+    #[serde(default)]
+    pub mode: InputMode,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -109,6 +113,24 @@ pub struct ConvertOutput {
     pub segment_candidates: Vec<Vec<Candidate>>,
     #[serde(default)]
     pub async_pending: bool,
+    #[serde(default)]
+    pub candidate_paging: Option<CandidatePagingInfo>,
+    #[serde(default)]
+    pub preedit_spans: Option<Vec<StyledSpan>>,
+    #[serde(default)]
+    pub preedit_cursor_byte: Option<usize>,
+    #[serde(default)]
+    pub live_commit_text: Option<String>,
+    #[serde(default)]
+    pub reading_preview: Option<ReadingPreview>,
+    #[serde(default)]
+    pub typed_keys: Option<String>,
+    #[serde(default)]
+    pub prompt_hint: Option<String>,
+    #[serde(default)]
+    pub candidate_meaning: Option<String>,
+    #[serde(default)]
+    pub page_size: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

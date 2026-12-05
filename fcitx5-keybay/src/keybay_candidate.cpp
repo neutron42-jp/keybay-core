@@ -1,5 +1,6 @@
 #include "keybay_candidate.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 #include "keybay_state.h"
@@ -48,16 +49,31 @@ void KeybayCandidateWord::select(InputContext * /*ic*/) const {
 KeybayCandidateList::KeybayCandidateList(
     const KeybayCandidateListRender &render, KeybayState *owner)
     : layout_hint_(toFcitxLayoutHint(render.layout_hint)) {
+    const int page_size =
+        (render.page_size > 0 && render.page_size <= 20)
+            ? static_cast<int>(render.page_size)
+            : 9;
     setLayoutHint(layout_hint_);
-    setPageSize(render.page_size > 0 ? static_cast<int>(render.page_size) : 9);
+    setPageSize(page_size);
     setCursorPositionAfterPaging(CursorPositionAfterPaging::SameAsLast);
 
+    const bool has_valid_cursor = render.has_cursor && render.item_count > 0 &&
+                                  render.cursor_index < render.item_count;
+    const size_t active_cursor = has_valid_cursor ? render.cursor_index : 0;
+    const size_t page_start =
+        (active_cursor / static_cast<size_t>(page_size)) *
+        static_cast<size_t>(page_size);
+
     std::vector<std::string> labels;
-    labels.reserve(render.label_count);
-    for (size_t i = 0; i < render.label_count; ++i) {
-        labels.emplace_back(render.selection_labels[i]
-                                ? render.selection_labels[i]
-                                : "");
+    if (page_start < render.label_count) {
+        const size_t end = std::min(
+            render.label_count, page_start + static_cast<size_t>(page_size));
+        labels.reserve(end - page_start);
+        for (size_t i = page_start; i < end; ++i) {
+            labels.emplace_back(render.selection_labels[i]
+                                    ? render.selection_labels[i]
+                                    : "");
+        }
     }
     setLabels(labels);
 
@@ -69,10 +85,11 @@ KeybayCandidateList::KeybayCandidateList(
             owner);
     }
 
-    if (render.has_cursor && render.item_count > 0 &&
-        render.cursor_index < render.item_count) {
+    if (has_valid_cursor) {
+        setPage(static_cast<int>(render.cursor_index) / page_size);
         setGlobalCursorIndex(static_cast<int>(render.cursor_index));
     } else {
+        setPage(0);
         setGlobalCursorIndex(-1);
     }
 }

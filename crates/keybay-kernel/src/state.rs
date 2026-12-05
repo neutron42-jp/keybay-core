@@ -157,6 +157,8 @@ pub struct SessionState {
     pub candidate_meaning: Option<String>,
     #[serde(default)]
     pub mode_popup_ms: Option<u32>,
+    #[serde(default)]
+    pub live_commit_text: Option<String>,
     pub surrounding_text: Option<String>,
     pub surrounding_cursor: u32,
     pub surrounding_anchor: u32,
@@ -189,6 +191,7 @@ impl SessionState {
             prompt_hint: None,
             candidate_meaning: None,
             mode_popup_ms: None,
+            live_commit_text: None,
             surrounding_text: None,
             surrounding_cursor: 0,
             surrounding_anchor: 0,
@@ -211,6 +214,7 @@ impl SessionState {
         self.typed_keys = None;
         self.prompt_hint = None;
         self.candidate_meaning = None;
+        self.live_commit_text = None;
     }
 
     pub fn snapshot(&self) -> StateSnapshot {

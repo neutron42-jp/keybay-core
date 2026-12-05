@@ -339,7 +339,9 @@ impl ConverterSlot for DynamicConverterSlot {
             .instance
             .call(&self.id, "handle_session_intent", &payload)?;
         let resp: Resp = serde_json::from_str(&raw)?;
-        if let Some(next_state) = resp.state {
+        if resp.outcome.is_some()
+            && let Some(next_state) = resp.state
+        {
             *state = next_state;
         }
         Ok(resp.outcome)

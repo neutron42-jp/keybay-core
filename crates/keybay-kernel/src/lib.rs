@@ -3,6 +3,7 @@ pub mod effect;
 pub mod kernel;
 pub mod slots;
 pub mod state;
+pub mod translit;
 
 pub use config::{
     ConfigField, ConfigFieldKind, ConfigSchema, CustomAction, InitialImeState, KeybayConfig,

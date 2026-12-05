@@ -163,6 +163,12 @@ pub struct SessionState {
     pub surrounding_cursor: u32,
     pub surrounding_anchor: u32,
     pub custom_data: serde_json::Value,
+    #[serde(skip)]
+    pub suggest_cache_key: Option<(String, usize, InputMode, Option<String>, u32)>,
+    #[serde(skip)]
+    pub base_preedit_spans: Option<Vec<StyledSpan>>,
+    #[serde(skip)]
+    pub base_preedit_cursor_byte: Option<usize>,
 }
 
 impl SessionState {
@@ -196,6 +202,9 @@ impl SessionState {
             surrounding_cursor: 0,
             surrounding_anchor: 0,
             custom_data: serde_json::Value::Object(serde_json::Map::new()),
+            suggest_cache_key: None,
+            base_preedit_spans: None,
+            base_preedit_cursor_byte: None,
         }
     }
 
@@ -215,6 +224,13 @@ impl SessionState {
         self.prompt_hint = None;
         self.candidate_meaning = None;
         self.live_commit_text = None;
+        self.invalidate_suggest_cache();
+    }
+
+    pub fn invalidate_suggest_cache(&mut self) {
+        self.suggest_cache_key = None;
+        self.base_preedit_spans = None;
+        self.base_preedit_cursor_byte = None;
     }
 
     pub fn snapshot(&self) -> StateSnapshot {

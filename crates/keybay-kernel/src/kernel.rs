@@ -209,6 +209,7 @@ impl Kernel {
                 if state.phase == SessionPhase::Converting {
                     state.phase = SessionPhase::Composing;
                     state.locked_splits.clear();
+                    state.invalidate_suggest_cache();
                 }
                 let had_raw = !state.preedit.raw.is_empty();
                 let at_end = state.preedit.cursor_char >= state.preedit.text.chars().count();
@@ -238,6 +239,7 @@ impl Kernel {
                 if state.phase == SessionPhase::Converting {
                     state.phase = SessionPhase::Composing;
                     state.locked_splits.clear();
+                    state.invalidate_suggest_cache();
                 }
                 let updated = slots
                     .preedit
@@ -311,6 +313,7 @@ impl Kernel {
                 {
                     let full = state.preedit.text.clone();
                     state.phase = SessionPhase::Converting;
+                    state.invalidate_suggest_cache();
                     state.segments = vec![Segment {
                         reading: full.clone(),
                         start_byte: 0,
@@ -494,6 +497,7 @@ impl Kernel {
                     SessionPhase::Converting => {
                         state.phase = SessionPhase::Composing;
                         state.locked_splits.clear();
+                        state.invalidate_suggest_cache();
                         Self::resegment_and_suggest(slots, state)?;
                         Ok(None)
                     }
@@ -557,6 +561,7 @@ impl Kernel {
                     let char_len = converted.chars().count();
                     let byte_len = converted.len();
                     state.phase = SessionPhase::Composing;
+                    state.invalidate_suggest_cache();
                     state.preedit = PreeditBuffer {
                         raw: String::new(),
                         text: converted.clone(),
@@ -621,23 +626,80 @@ impl Kernel {
         Self::resegment_and_convert(slots, state, true)
     }
 
+    fn apply_composing_spans(
+        state: &mut SessionState,
+        base_spans: Option<&[StyledSpan]>,
+        base_cursor_byte: Option<usize>,
+    ) {
+        let cursor_at_end = state.preedit.cursor_char >= state.preedit.text.chars().count();
+        if let Some(base) = base_spans
+            && cursor_at_end
+        {
+            let mut spans = base.to_vec();
+            let mut cursor_byte =
+                base_cursor_byte.unwrap_or_else(|| spans.iter().map(|s| s.text.len()).sum());
+            if !state.preedit.raw.is_empty() && state.phase == SessionPhase::Composing {
+                cursor_byte += state.preedit.raw.len();
+                spans.push(StyledSpan {
+                    text: state.preedit.raw.clone(),
+                    highlight: false,
+                    underline: true,
+                });
+            }
+            state.preedit_spans = Some(spans);
+            state.preedit_cursor_byte = Some(cursor_byte);
+        } else {
+            state.preedit_spans = None;
+            state.preedit_cursor_byte = None;
+        }
+    }
+
     fn resegment_and_convert(
         slots: &ActiveSlots,
         state: &mut SessionState,
         is_suggest: bool,
     ) -> Result<()> {
         if state.preedit.text.is_empty() {
+            state.invalidate_suggest_cache();
             state.segments.clear();
             state.segment_candidates.clear();
             state.selected_candidate.clear();
             state.active_segment = 0;
             return Ok(());
         }
-        let cursor_byte = Self::cursor_byte_in(&state.preedit.text, state.preedit.cursor_char);
-        let mut segments =
+        let cache_key = is_suggest.then(|| {
+            (
+                state.preedit.text.clone(),
+                state.preedit.cursor_char,
+                state.mode.clone(),
+                state.surrounding_text.clone(),
+                state.surrounding_cursor,
+            )
+        });
+        if is_suggest
+            && state.phase == SessionPhase::Composing
+            && state.locked_splits.is_empty()
+            && state.suggest_cache_key.as_ref() == cache_key.as_ref()
+        {
+            let base_spans = state.base_preedit_spans.clone();
+            let base_cursor = state.base_preedit_cursor_byte;
+            Self::apply_composing_spans(state, base_spans.as_deref(), base_cursor);
+            return Ok(());
+        }
+
+        let mut segments = if is_suggest && state.locked_splits.is_empty() {
+            vec![Segment {
+                reading: state.preedit.text.clone(),
+                start_byte: 0,
+                end_byte: state.preedit.text.len(),
+                locked: false,
+            }]
+        } else {
+            let cursor_byte = Self::cursor_byte_in(&state.preedit.text, state.preedit.cursor_char);
             slots
                 .segmenter
-                .segment(&state.preedit.text, cursor_byte, &state.locked_splits)?;
+                .segment(&state.preedit.text, cursor_byte, &state.locked_splits)?
+        };
         if segments.is_empty() {
             segments.push(Segment {
                 reading: state.preedit.text.clone(),
@@ -682,27 +744,16 @@ impl Kernel {
                 .flatten()
         });
 
-        let cursor_at_end = state.preedit.cursor_char >= state.preedit.text.chars().count();
-        if let Some(mut spans) = out.preedit_spans
-            && cursor_at_end
-        {
-            let mut cursor_byte = out
-                .preedit_cursor_byte
-                .unwrap_or_else(|| spans.iter().map(|s| s.text.len()).sum());
-            if !state.preedit.raw.is_empty() && state.phase == SessionPhase::Composing {
-                cursor_byte += state.preedit.raw.len();
-                spans.push(StyledSpan {
-                    text: state.preedit.raw.clone(),
-                    highlight: false,
-                    underline: true,
-                });
-            }
-            state.preedit_spans = Some(spans);
-            state.preedit_cursor_byte = Some(cursor_byte);
+        let base_spans = out.preedit_spans;
+        let base_cursor = out.preedit_cursor_byte;
+        if is_suggest && state.locked_splits.is_empty() {
+            state.suggest_cache_key = cache_key;
+            state.base_preedit_spans = base_spans.clone();
+            state.base_preedit_cursor_byte = base_cursor;
         } else {
-            state.preedit_spans = None;
-            state.preedit_cursor_byte = None;
+            state.invalidate_suggest_cache();
         }
+        Self::apply_composing_spans(state, base_spans.as_deref(), base_cursor);
         Ok(())
     }
 
@@ -1217,11 +1268,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(session.phase, SessionPhase::Composing);
-        assert_eq!(session.segments.len(), 2);
-        assert_eq!(r1.client_preedit.unwrap().spans[0].text, "にほんご");
+        assert_eq!(session.segments.len(), 1);
+        assert_eq!(r1.client_preedit.unwrap().spans[0].text, "にほんごを");
 
         let r2 = Kernel::apply_intents(&slots, &mut session, &[Intent::StartConvert]).unwrap();
         assert_eq!(session.phase, SessionPhase::Converting);
+        assert_eq!(session.segments.len(), 2);
         assert_eq!(r2.candidates.as_ref().unwrap().items[0].text, "日本語");
 
         // Stale async epoch should be ignored.

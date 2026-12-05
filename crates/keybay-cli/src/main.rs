@@ -107,8 +107,10 @@ fn main() -> Result<()> {
             }
         }
         Command::Modules => {
-            if let Ok(resp) = send_control_request(&sock_path, &ControlRequest::ListModules) {
-                print_resp(resp)?;
+            if let Ok(ControlResponse::Ok { data }) =
+                send_control_request(&sock_path, &ControlRequest::ListModules)
+            {
+                println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
                 let mods = discover_modules(&[default_modules_dir(), cfg_dir.join("modules")]);
                 let records: Vec<_> = mods.into_iter().map(|m| m.record).collect();

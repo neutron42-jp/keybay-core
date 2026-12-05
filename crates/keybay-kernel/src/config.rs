@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::state::InputMode;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelectOption {
     pub value: String,
@@ -113,8 +115,27 @@ impl Default for SlotsConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialImeState {
+    #[default]
+    ImeOn,
+    Direct,
+}
+
+impl InitialImeState {
+    pub fn to_input_mode(self) -> InputMode {
+        match self {
+            Self::ImeOn => InputMode::Hiragana,
+            Self::Direct => InputMode::Direct,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeConfig {
+    #[serde(default)]
+    pub initial_ime_state: InitialImeState,
     #[serde(default)]
     pub log_session_jsonl: bool,
     #[serde(default = "default_wasm_timeout_ms")]
@@ -135,6 +156,7 @@ fn default_async_workers() -> usize {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
+            initial_ime_state: InitialImeState::ImeOn,
             log_session_jsonl: false,
             wasm_timeout_ms: default_wasm_timeout_ms(),
             async_workers: default_async_workers(),

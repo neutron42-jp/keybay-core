@@ -996,6 +996,33 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
         rt = self._config.setdefault("runtime", {})
         grp = Adw.PreferencesGroup(title="Runtime Settings")
 
+        init_options = [
+            ("ime_on", "IME On (Hiragana)"),
+            ("direct", "Direct (ASCII Passthrough)"),
+        ]
+        cur_init = str(rt.get("initial_ime_state", "ime_on")).lower()
+        init_row = Adw.ComboRow(
+            title="Initial IME State",
+            subtitle="Default input mode when starting a new session or application",
+        )
+        init_model = Gtk.StringList()
+        init_sel = 0
+        for i, (val, lbl) in enumerate(init_options):
+            init_model.append(lbl)
+            if val == cur_init:
+                init_sel = i
+        init_row.set_model(init_model)
+        init_row.set_selected(init_sel)
+
+        def on_init_mode(r: Adw.ComboRow, _p: Any) -> None:
+            idx = r.get_selected()
+            if 0 <= idx < len(init_options):
+                self._config.setdefault("runtime", {})["initial_ime_state"] = init_options[idx][0]
+                self._schedule_save()
+
+        init_row.connect("notify::selected", on_init_mode)
+        grp.add(init_row)
+
         log_row = Adw.SwitchRow(
             title="Record Session Log (JSONL)",
             subtitle="Appends key and commit events to ~/.local/share/keybay/logs/session.jsonl",

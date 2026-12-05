@@ -5,8 +5,8 @@ pub mod slots;
 pub mod state;
 
 pub use config::{
-    ConfigField, ConfigFieldKind, ConfigSchema, CustomAction, KeybayConfig, RuntimeConfig,
-    SelectOption, SlotsConfig, validate_and_fill_defaults,
+    ConfigField, ConfigFieldKind, ConfigSchema, CustomAction, InitialImeState, KeybayConfig,
+    RuntimeConfig, SelectOption, SlotsConfig, validate_and_fill_defaults,
 };
 pub use effect::{EffectRegistry, EffectScope};
 pub use kernel::{ActiveSlots, Kernel};

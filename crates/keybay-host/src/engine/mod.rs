@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use keybay_js::{JsEngine, JsHostBridge, JsPluginHandle};
 use keybay_kernel::{
-    ActiveSlots, Candidate, ConfigSchema, EffectRegistry, Intent, Kernel, KeybayConfig,
-    PluginMetadata, RawKeyEvent, RenderSnapshot, SessionState, SlotKind, SlotsConfig,
+    ActiveSlots, Candidate, ConfigSchema, EffectRegistry, InputMode, Intent, Kernel, KeybayConfig,
+    PluginMetadata, RawKeyEvent, RenderSnapshot, SessionPhase, SessionState, SlotKind, SlotsConfig,
 };
 use keybay_wasm::{WasmEngine, WasmHostBridge, WasmPluginHandle};
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -340,12 +340,23 @@ impl KeybayEngine {
             effects,
         });
 
+        let new_initial_state = new_gen.config.runtime.initial_ime_state;
         let prev = {
             let mut guard = self.generation.write().expect("gen lock poisoned");
             guard.replace(new_gen)
         };
         if let Some(old_gen) = prev {
             old_gen.effects.rollback();
+            if old_gen.config.runtime.initial_ime_state != new_initial_state {
+                let target_mode = new_initial_state.to_input_mode();
+                let sessions_guard = self.sessions.read().expect("sessions lock poisoned");
+                for session_arc in sessions_guard.values() {
+                    let mut st = session_arc.lock().expect("session lock poisoned");
+                    if st.phase == SessionPhase::Idle && st.preedit.text.is_empty() {
+                        st.mode = target_mode.clone();
+                    }
+                }
+            }
         }
 
         info!(generation = gen_id, "keybay generation mounted");
@@ -422,9 +433,22 @@ impl KeybayEngine {
         Ok(())
     }
 
+    pub fn initial_input_mode(&self) -> InputMode {
+        self.generation
+            .read()
+            .expect("gen lock poisoned")
+            .as_ref()
+            .map(|g| g.config.runtime.initial_ime_state.to_input_mode())
+            .unwrap_or(InputMode::Hiragana)
+    }
+
     pub fn create_session(&self, session_id: u64) {
+        let mode = self.initial_input_mode();
         let mut guard = self.sessions.write().expect("sessions lock poisoned");
-        guard.insert(session_id, Arc::new(Mutex::new(SessionState::new(session_id))));
+        guard.insert(
+            session_id,
+            Arc::new(Mutex::new(SessionState::with_initial_mode(session_id, mode))),
+        );
     }
 
     pub fn remove_session(&self, session_id: u64) {
@@ -735,10 +759,11 @@ impl KeybayEngine {
         {
             return existing;
         }
+        let mode = self.initial_input_mode();
         let mut guard = self.sessions.write().expect("sessions lock poisoned");
         guard
             .entry(session_id)
-            .or_insert_with(|| Arc::new(Mutex::new(SessionState::new(session_id))))
+            .or_insert_with(|| Arc::new(Mutex::new(SessionState::with_initial_mode(session_id, mode))))
             .clone()
     }
 }

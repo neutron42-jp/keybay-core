@@ -140,11 +140,15 @@ pub struct SessionState {
 
 impl SessionState {
     pub fn new(session_id: u64) -> Self {
+        Self::with_initial_mode(session_id, InputMode::Hiragana)
+    }
+
+    pub fn with_initial_mode(session_id: u64, mode: InputMode) -> Self {
         Self {
             session_id,
             epoch: 0,
             phase: SessionPhase::Idle,
-            mode: InputMode::Hiragana,
+            mode,
             preedit: PreeditBuffer::default(),
             preedit_spans: None,
             preedit_cursor_byte: None,

@@ -339,3 +339,59 @@ layout = "mozc.layout"
 
     let _ = std::fs::remove_dir_all(&temp);
 }
+
+#[test]
+fn initial_ime_state_direct_and_ime_on() {
+    let temp = std::env::temp_dir().join(format!("keybay-init-mode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+
+    let engine = KeybayEngine::new(temp.clone(), None).unwrap();
+    engine.create_session(1);
+    let snap_on = engine.handle_key(1, &key_char("a", 10)).unwrap();
+    assert!(snap_on.consumed);
+    assert_eq!(
+        snap_on
+            .client_preedit
+            .unwrap()
+            .spans
+            .into_iter()
+            .map(|s| s.text)
+            .collect::<String>(),
+        "あ"
+    );
+    engine.reset_session(1).unwrap();
+
+    std::fs::write(
+        temp.join("config.toml"),
+        "[runtime]\ninitial_ime_state = \"direct\"\n",
+    )
+    .unwrap();
+    engine.reload_from_disk().unwrap();
+    assert_eq!(engine.initial_input_mode(), keybay_kernel::InputMode::Direct);
+
+    // Existing idle session switches to Direct, and a brand-new session starts Direct too.
+    let snap_idle_direct = engine.handle_key(1, &key_char("a", 20)).unwrap();
+    assert!(!snap_idle_direct.consumed);
+
+    engine.create_session(2);
+    let snap_new_direct = engine.handle_key(2, &key_char("a", 30)).unwrap();
+    assert!(!snap_new_direct.consumed);
+
+    // Turning IME On enables Japanese input cleanly.
+    engine.apply_intents(2, &[keybay_kernel::Intent::ImeOn]).unwrap();
+    let snap_after_on = engine.handle_key(2, &key_char("a", 40)).unwrap();
+    assert!(snap_after_on.consumed);
+    assert_eq!(
+        snap_after_on
+            .client_preedit
+            .unwrap()
+            .spans
+            .into_iter()
+            .map(|s| s.text)
+            .collect::<String>(),
+        "あ"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp);
+}

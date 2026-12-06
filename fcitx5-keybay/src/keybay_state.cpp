@@ -95,9 +95,31 @@ void KeybayState::keyEvent(KeyEvent &event) {
     if (!snap) {
         return;
     }
+
+    constexpr uint32_t kBackSpaceSym = 0xff08;
+    const bool is_backspace = (kev.keysym == kBackSpaceSym);
+    if (!is_backspace && !event.isRelease() && !event.key().isModifier()) {
+        backspace_consumed_in_hold_ = false;
+    }
+
     if (snap->consumed) {
+        if (is_backspace && !event.isRelease()) {
+            backspace_consumed_in_hold_ = true;
+        }
         event.filterAndAccept();
         applySnapshot(snap);
+    } else if (is_backspace && backspace_consumed_in_hold_) {
+        if (event.isRelease()) {
+            backspace_consumed_in_hold_ = false;
+            event.filterAndAccept();
+        } else {
+            // Wayland/X11 apps do not start native repeat when the initial BackSpace
+            // press was filtered for preedit deletion; forward explicit press+release
+            // taps once composition clears so continued holding deletes committed text.
+            event.filterAndAccept();
+            ic_->forwardKey(event.rawKey(), false, event.time());
+            ic_->forwardKey(event.rawKey(), true, event.time());
+        }
     } else {
         if (transient_aux_visible_ && !event.isRelease() &&
             !event.key().isModifier()) {
@@ -150,6 +172,7 @@ void KeybayState::pageCandidates(bool prev) {
 }
 
 void KeybayState::reset() {
+    backspace_consumed_in_hold_ = false;
     if (!session_) {
         return;
     }

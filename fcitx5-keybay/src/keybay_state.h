@@ -42,6 +42,7 @@ private:
     KeybaySessionHandle *session_ = nullptr;
     std::unique_ptr<EventSourceTime> mode_popup_timer_;
     bool transient_aux_visible_ = false;
+    bool backspace_consumed_in_hold_ = false;
     uint64_t mode_popup_seq_ = 0;
 };
 

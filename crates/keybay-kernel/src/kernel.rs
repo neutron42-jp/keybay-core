@@ -699,9 +699,13 @@ impl Kernel {
             }]
         } else {
             let cursor_byte = Self::cursor_byte_in(&state.preedit.text, state.preedit.cursor_char);
-            let segs = slots
-                .segmenter
-                .segment(&state.preedit.text, cursor_byte, &state.locked_splits)?;
+            let segs = if state.locked_splits.contains(&state.preedit.text.len()) {
+                Self::segments_from_locked_splits(&state.preedit.text, &state.locked_splits)
+            } else {
+                slots
+                    .segmenter
+                    .segment(&state.preedit.text, cursor_byte, &state.locked_splits)?
+            };
             if slots.middlewares.segmenter.is_empty() {
                 segs
             } else {
@@ -877,6 +881,38 @@ impl Kernel {
         ascii
     }
 
+    fn segments_from_locked_splits(text: &str, locked_splits: &[usize]) -> Vec<Segment> {
+        let mut splits: Vec<usize> = locked_splits
+            .iter()
+            .copied()
+            .filter(|&b| b > 0 && b <= text.len() && text.is_char_boundary(b))
+            .collect();
+        splits.sort_unstable();
+        splits.dedup();
+        let mut out = Vec::with_capacity(splits.len() + 1);
+        let mut offset = 0usize;
+        for b in splits {
+            if b > offset {
+                out.push(Segment {
+                    reading: text[offset..b].to_string(),
+                    start_byte: offset,
+                    end_byte: b,
+                    locked: true,
+                });
+                offset = b;
+            }
+        }
+        if offset < text.len() {
+            out.push(Segment {
+                reading: text[offset..].to_string(),
+                start_byte: offset,
+                end_byte: text.len(),
+                locked: false,
+            });
+        }
+        out
+    }
+
     fn resize_active_segment(
         slots: &ActiveSlots,
         state: &mut SessionState,
@@ -899,17 +935,19 @@ impl Kernel {
                 .nth(new_chars)
                 .map(|(b, _)| b)
                 .unwrap_or(tail.len());
+        if new_end_byte == cur_end_byte {
+            return Ok(());
+        }
 
-        // Lock boundaries up through active segment, drop splits past new_end_byte.
+        // Lock boundaries up through active segment (including `full.len()` when merged to the end
+        // so segmenters cannot immediately re-split the merged segment).
         let mut locked: Vec<usize> = state
             .segments
             .iter()
             .take(active)
             .map(|s| s.end_byte)
             .collect();
-        if new_end_byte < full.len() {
-            locked.push(new_end_byte);
-        }
+        locked.push(new_end_byte);
         locked.sort_unstable();
         locked.dedup();
         state.locked_splits = locked;
@@ -1697,5 +1735,28 @@ mod tests {
         // Next 'o' must still feed "at" (not "At") to StickyPreedit -> yields "あと"!
         Kernel::apply_intents(&slots, &mut s, &[Intent::InputChar { text: "o".into() }]).unwrap();
         assert_eq!(s.preedit.text, "あと");
+    }
+
+    #[test]
+    fn expand_segment_to_end_merges_all_segments_into_one() {
+        let slots = make_slots();
+        let mut s = SessionState::new(13);
+        for ch in ["に", "ほ", "ん", "ご", "を"] {
+            Kernel::apply_intents(&slots, &mut s, &[Intent::InputChar { text: ch.into() }]).unwrap();
+        }
+        Kernel::apply_intents(&slots, &mut s, &[Intent::StartConvert]).unwrap();
+        // MockSegmenter splits "にほんごを" into ["にほんご", "を"].
+        assert_eq!(s.segments.len(), 2);
+
+        // Expanding segment 0 to the end must lock the full span into 1 segment instead of re-splitting.
+        Kernel::apply_intents(&slots, &mut s, &[Intent::ResizeSegment { delta: 1 }]).unwrap();
+        assert_eq!(s.segments.len(), 1);
+        assert_eq!(s.segments[0].reading, "にほんごを");
+
+        // Shrinking afterwards still splits cleanly.
+        Kernel::apply_intents(&slots, &mut s, &[Intent::ResizeSegment { delta: -2 }]).unwrap();
+        assert_eq!(s.segments.len(), 2);
+        assert_eq!(s.segments[0].reading, "にほん");
+        assert_eq!(s.segments[1].reading, "ごを");
     }
 }

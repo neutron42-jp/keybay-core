@@ -31,6 +31,7 @@ const BUILTIN_CONVERTER_TS: &str = include_str!("../../../../plugins/builtin/con
 const BUILTIN_LAYOUT_TS: &str = include_str!("../../../../plugins/builtin/layout-dynamic.ts");
 const BUILTIN_MW_EMOJI_TS: &str = include_str!("../../../../plugins/builtin/mw-emoji-candidates.ts");
 const BUILTIN_MW_DEDUP_TS: &str = include_str!("../../../../plugins/builtin/mw-cand-dedup.ts");
+const BUILTIN_MW_CAP_EN_TS: &str = include_str!("../../../../plugins/builtin/mw-capitalize-en.ts");
 
 pub(super) enum LoadedPlugin {
     Js(Arc<JsPluginHandle>),
@@ -78,6 +79,9 @@ pub(super) fn builtin_source(id: &str) -> Option<(&'static str, &'static str)> {
             BUILTIN_MW_EMOJI_TS,
         )),
         "builtin.mw-cand-dedup" => Some(("plugins/builtin/mw-cand-dedup.ts", BUILTIN_MW_DEDUP_TS)),
+        "builtin.mw-capitalize-en" => {
+            Some(("plugins/builtin/mw-capitalize-en.ts", BUILTIN_MW_CAP_EN_TS))
+        }
         _ => None,
     }
 }
@@ -100,6 +104,7 @@ impl KeybayEngine {
             "builtin.layout-dynamic",
             "builtin.mw-emoji-candidates",
             "builtin.mw-cand-dedup",
+            "builtin.mw-capitalize-en",
         ];
         for id in builtin_ids {
             if let Some((path_hint, src)) = builtin_source(id) {

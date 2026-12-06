@@ -448,6 +448,8 @@ layout = ["custom.mw-dots"]
     let engine = KeybayEngine::new(temp.clone(), None).unwrap();
     let cat = engine.catalog();
     assert!(cat.plugins.iter().any(|p| p.id == "builtin.mw-emoji-candidates"));
+    assert!(cat.plugins.iter().any(|p| p.id == "builtin.mw-cand-dedup"));
+    assert!(cat.plugins.iter().any(|p| p.id == "builtin.mw-capitalize-en"));
     assert!(cat.plugins.iter().any(|p| p.id == "custom.mw-dots"));
     assert_eq!(
         cat.active_middlewares.converter,

@@ -194,10 +194,11 @@ def get_config_dir() -> Path:
 
 
 def get_control_socket_path() -> Path:
+    uid = os.getuid()
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
     if runtime_dir:
-        return Path(runtime_dir) / "keybay.sock"
-    return Path(f"/tmp/keybay-{os.getuid()}.sock")
+        return Path(runtime_dir) / f"keybay.{uid}.sock"
+    return Path(f"/tmp/keybay.{uid}.sock")
 
 
 def query_control_socket(
@@ -251,7 +252,7 @@ def find_keybayctl() -> str:
 
 
 def fetch_catalog(config_dir: Path) -> tuple[dict[str, Any], bool]:
-    live = query_control_socket("catalog")
+    live = query_control_socket("catalog") if config_dir.resolve() == get_config_dir().resolve() else None
     if live is not None:
         return live, True
 

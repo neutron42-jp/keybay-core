@@ -6,11 +6,13 @@ use anyhow::{Result, anyhow, bail};
 use keybay_js::{JsEngine, JsPluginHandle};
 use keybay_kernel::{
     ConfigSchema, ConverterSlot, EffectRegistry, KeybayConfig, KeymapSlot, LayoutSlot,
-    PluginMetadata, PreeditSlot, SegmenterSlot, SlotKind, validate_and_fill_defaults,
+    MiddlewareHook, MiddlewarePipeline, MiddlewarePlugin, PluginMetadata, PreeditSlot,
+    SegmenterSlot, SlotKind, validate_and_fill_defaults,
 };
 use keybay_wasm::{WasmHostBridge, WasmPluginHandle};
 use tracing::warn;
 
+use crate::fallback::SafeMiddlewarePlugin;
 use crate::importer::discover_modules;
 use crate::module_abi::{
     DynamicConverterSlot, DynamicPreeditSlot, DynamicSegmenterSlot, NativeModuleInstance,
@@ -27,6 +29,8 @@ const BUILTIN_PREEDIT_TS: &str = include_str!("../../../../plugins/builtin/preed
 const BUILTIN_SEGMENTER_TS: &str = include_str!("../../../../plugins/builtin/segmenter-basic.ts");
 const BUILTIN_CONVERTER_TS: &str = include_str!("../../../../plugins/builtin/converter-basic.ts");
 const BUILTIN_LAYOUT_TS: &str = include_str!("../../../../plugins/builtin/layout-dynamic.ts");
+const BUILTIN_MW_EMOJI_TS: &str = include_str!("../../../../plugins/builtin/mw-emoji-candidates.ts");
+const BUILTIN_MW_DEDUP_TS: &str = include_str!("../../../../plugins/builtin/mw-cand-dedup.ts");
 
 pub(super) enum LoadedPlugin {
     Js(Arc<JsPluginHandle>),
@@ -69,6 +73,11 @@ pub(super) fn builtin_source(id: &str) -> Option<(&'static str, &'static str)> {
             Some(("plugins/builtin/converter-basic.ts", BUILTIN_CONVERTER_TS))
         }
         "builtin.layout-dynamic" => Some(("plugins/builtin/layout-dynamic.ts", BUILTIN_LAYOUT_TS)),
+        "builtin.mw-emoji-candidates" => Some((
+            "plugins/builtin/mw-emoji-candidates.ts",
+            BUILTIN_MW_EMOJI_TS,
+        )),
+        "builtin.mw-cand-dedup" => Some(("plugins/builtin/mw-cand-dedup.ts", BUILTIN_MW_DEDUP_TS)),
         _ => None,
     }
 }
@@ -89,6 +98,8 @@ impl KeybayEngine {
             "builtin.segmenter-basic",
             "builtin.converter-basic",
             "builtin.layout-dynamic",
+            "builtin.mw-emoji-candidates",
+            "builtin.mw-cand-dedup",
         ];
         for id in builtin_ids {
             if let Some((path_hint, src)) = builtin_source(id) {
@@ -459,6 +470,37 @@ impl KeybayEngine {
         bail!("layout slot '{spec}' must be a JS/TS plugin")
     }
 
+    pub(super) fn bind_middlewares(
+        &self,
+        config: &KeybayConfig,
+        js: &HashMap<String, Arc<JsPluginHandle>>,
+    ) -> Result<MiddlewarePipeline> {
+        let bind_list = |hook: MiddlewareHook| -> Result<Vec<Arc<dyn MiddlewarePlugin>>> {
+            let mut out = Vec::new();
+            for spec in config.middlewares.list_for(hook) {
+                let Some(h) = js.get(spec) else {
+                    bail!("middleware '{spec}' (hook '{}') not loaded", hook.as_str());
+                };
+                ensure_hooks(&h.metadata, hook)?;
+                let wrapped: Arc<dyn MiddlewarePlugin> = Arc::new(SafeMiddlewarePlugin {
+                    primary: h.clone(),
+                    faulted: std::sync::atomic::AtomicBool::new(false),
+                });
+                out.push(wrapped);
+            }
+            Ok(out)
+        };
+        Ok(MiddlewarePipeline {
+            raw_key: bind_list(MiddlewareHook::RawKey)?,
+            keymap: bind_list(MiddlewareHook::Keymap)?,
+            preedit: bind_list(MiddlewareHook::Preedit)?,
+            segmenter: bind_list(MiddlewareHook::Segmenter)?,
+            convert_request: bind_list(MiddlewareHook::ConvertRequest)?,
+            converter: bind_list(MiddlewareHook::Converter)?,
+            layout: bind_list(MiddlewareHook::Layout)?,
+        })
+    }
+
     pub(super) fn bind_preedit(
         &self,
         spec: &str,
@@ -561,13 +603,25 @@ impl KeybayEngine {
 }
 
 fn ensure_provides(meta: &PluginMetadata, kind: SlotKind) -> Result<()> {
-    if meta.provides.is_empty() || meta.provides.contains(&kind) {
+    if meta.provides.contains(&kind) || (meta.provides.is_empty() && meta.hooks.is_empty()) {
         Ok(())
     } else {
         bail!(
             "plugin '{}' does not declare slot '{}'",
             meta.id,
             kind.as_str()
+        )
+    }
+}
+
+fn ensure_hooks(meta: &PluginMetadata, hook: MiddlewareHook) -> Result<()> {
+    if meta.hooks.contains(&hook) || meta.hooks.is_empty() {
+        Ok(())
+    } else {
+        bail!(
+            "middleware '{}' does not declare hook '{}'",
+            meta.id,
+            hook.as_str()
         )
     }
 }

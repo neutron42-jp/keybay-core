@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use keybay_kernel::{
     Candidate, CandidateListRender, CommittedSegment, ConvertOutput, ConvertRequest, ConverterSlot,
-    Intent, KeymapAction, KeymapSlot, LayoutHint, LayoutSlot, PreeditBuffer, PreeditOp,
-    PreeditRender, PreeditSlot, RawKeyEvent, RenderSnapshot, Segment, SegmenterSlot,
+    Intent, KeymapAction, KeymapSlot, LayoutHint, LayoutSlot, MiddlewarePlugin, PreeditBuffer,
+    PreeditOp, PreeditRender, PreeditSlot, RawKeyEvent, RenderSnapshot, Segment, SegmenterSlot,
     SessionIntentContext, SessionIntentOutcome, SessionPhase, SessionState, StateSnapshot,
     StyledSpan,
 };
@@ -363,5 +363,86 @@ impl LayoutSlot for SafeLayoutSlot {
             }
         }
         FallbackLayout.render(state)
+    }
+}
+
+pub struct SafeMiddlewarePlugin {
+    pub primary: Arc<dyn MiddlewarePlugin>,
+    pub faulted: AtomicBool,
+}
+
+impl SafeMiddlewarePlugin {
+    fn run_guard<T>(
+        &self,
+        hook_name: &str,
+        fallback: T,
+        f: impl FnOnce(&Arc<dyn MiddlewarePlugin>) -> Result<T>,
+    ) -> T {
+        if self.faulted.load(Ordering::Relaxed) {
+            return fallback;
+        }
+        match f(&self.primary) {
+            Ok(v) => v,
+            Err(e) => {
+                self.faulted.store(true, Ordering::Relaxed);
+                warn!(
+                    plugin = %self.primary.id(),
+                    hook = hook_name,
+                    error = %e,
+                    "middleware faulted; bypassing"
+                );
+                fallback
+            }
+        }
+    }
+}
+
+impl MiddlewarePlugin for SafeMiddlewarePlugin {
+    fn id(&self) -> &str {
+        self.primary.id()
+    }
+
+    fn on_raw_key(&self, key: RawKeyEvent, state: &StateSnapshot) -> Result<RawKeyEvent> {
+        let fb = key.clone();
+        Ok(self.run_guard("raw_key", fb, |p| p.on_raw_key(key, state)))
+    }
+
+    fn on_keymap(&self, action: KeymapAction, state: &StateSnapshot) -> Result<KeymapAction> {
+        let fb = action.clone();
+        Ok(self.run_guard("keymap", fb, |p| p.on_keymap(action, state)))
+    }
+
+    fn on_preedit(&self, buf: PreeditBuffer, state: &StateSnapshot) -> Result<PreeditBuffer> {
+        let fb = buf.clone();
+        Ok(self.run_guard("preedit", fb, |p| p.on_preedit(buf, state)))
+    }
+
+    fn on_segmenter(&self, segments: Vec<Segment>, state: &StateSnapshot) -> Result<Vec<Segment>> {
+        let fb = segments.clone();
+        Ok(self.run_guard("segmenter", fb, |p| p.on_segmenter(segments, state)))
+    }
+
+    fn on_convert_request(
+        &self,
+        req: ConvertRequest,
+        state: &StateSnapshot,
+    ) -> Result<ConvertRequest> {
+        let fb = req.clone();
+        Ok(self.run_guard("convert_request", fb, |p| p.on_convert_request(req, state)))
+    }
+
+    fn on_converter(
+        &self,
+        out: ConvertOutput,
+        req: &ConvertRequest,
+        state: &StateSnapshot,
+    ) -> Result<ConvertOutput> {
+        let fb = out.clone();
+        Ok(self.run_guard("converter", fb, |p| p.on_converter(out, req, state)))
+    }
+
+    fn on_layout(&self, render: RenderSnapshot, state: &StateSnapshot) -> Result<RenderSnapshot> {
+        let fb = render.clone();
+        Ok(self.run_guard("layout", fb, |p| p.on_layout(render, state)))
     }
 }

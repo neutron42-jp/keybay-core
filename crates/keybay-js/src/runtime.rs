@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow, bail};
 use keybay_kernel::{
     CommittedSegment, ConvertOutput, ConvertRequest, ConverterSlot, KeymapAction,
-    KeymapSlot, LayoutSlot, PluginMetadata, PreeditBuffer, PreeditOp, PreeditSlot, RawKeyEvent,
-    RenderSnapshot, Segment, SegmenterSlot, StateSnapshot,
+    KeymapSlot, LayoutSlot, MiddlewarePlugin, PluginMetadata, PreeditBuffer, PreeditOp,
+    PreeditSlot, RawKeyEvent, RenderSnapshot, Segment, SegmenterSlot, StateSnapshot,
 };
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{Context, Ctx, Function, Module, Object, Runtime, Value};
@@ -292,6 +292,112 @@ impl LayoutSlot for JsPluginHandle {
     }
 }
 
+impl MiddlewarePlugin for JsPluginHandle {
+    fn id(&self) -> &str {
+        &self.metadata.id
+    }
+
+    fn on_raw_key(&self, key: RawKeyEvent, state: &StateSnapshot) -> Result<RawKeyEvent> {
+        let out = self.call_json(
+            "onRawKey",
+            serde_json::to_string(&key)?,
+            Some(serde_json::to_string(state)?),
+            None,
+        )?;
+        if out == "null" {
+            return Ok(key);
+        }
+        Ok(serde_json::from_str(&out)?)
+    }
+
+    fn on_keymap(&self, action: KeymapAction, state: &StateSnapshot) -> Result<KeymapAction> {
+        let out = self.call_json(
+            "onKeymap",
+            serde_json::to_string(&action)?,
+            Some(serde_json::to_string(state)?),
+            None,
+        )?;
+        if out == "null" {
+            return Ok(action);
+        }
+        Ok(serde_json::from_str(&out)?)
+    }
+
+    fn on_preedit(&self, buf: PreeditBuffer, state: &StateSnapshot) -> Result<PreeditBuffer> {
+        let out = self.call_json(
+            "onPreedit",
+            serde_json::to_string(&buf)?,
+            Some(serde_json::to_string(state)?),
+            None,
+        )?;
+        if out == "null" {
+            return Ok(buf);
+        }
+        Ok(serde_json::from_str(&out)?)
+    }
+
+    fn on_segmenter(&self, segments: Vec<Segment>, state: &StateSnapshot) -> Result<Vec<Segment>> {
+        let out = self.call_json(
+            "onSegmenter",
+            serde_json::to_string(&segments)?,
+            Some(serde_json::to_string(state)?),
+            None,
+        )?;
+        if out == "null" {
+            return Ok(segments);
+        }
+        Ok(serde_json::from_str(&out)?)
+    }
+
+    fn on_convert_request(
+        &self,
+        req: ConvertRequest,
+        state: &StateSnapshot,
+    ) -> Result<ConvertRequest> {
+        let out = self.call_json(
+            "onConvertRequest",
+            serde_json::to_string(&req)?,
+            Some(serde_json::to_string(state)?),
+            None,
+        )?;
+        if out == "null" {
+            return Ok(req);
+        }
+        Ok(serde_json::from_str(&out)?)
+    }
+
+    fn on_converter(
+        &self,
+        out_val: ConvertOutput,
+        req: &ConvertRequest,
+        state: &StateSnapshot,
+    ) -> Result<ConvertOutput> {
+        let out = self.call_json(
+            "onConverter",
+            serde_json::to_string(&out_val)?,
+            Some(serde_json::to_string(req)?),
+            Some(serde_json::to_string(state)?),
+        )?;
+        if out == "null" {
+            return Ok(out_val);
+        }
+        Ok(serde_json::from_str(&out)?)
+    }
+
+    fn on_layout(&self, render: RenderSnapshot, state: &StateSnapshot) -> Result<RenderSnapshot> {
+        let out = self.call_json(
+            "onLayout",
+            serde_json::to_string(&render)?,
+            Some(serde_json::to_string(state)?),
+            None,
+        )?;
+        if out == "null" {
+            return Ok(render);
+        }
+        Ok(serde_json::from_str(&out)?)
+    }
+}
+
 fn canonicalize_module_spec(name: &str) -> String {
     let trimmed = name
         .trim_start_matches("./")
@@ -469,6 +575,10 @@ fn run_js_actor(
                     name: String(manifest.name || manifest.id),
                     version: String(manifest.version || "0.1.0"),
                     provides: Array.isArray(manifest.provides) ? manifest.provides : (Array.isArray(manifest.slots) ? manifest.slots : []),
+                    hooks: Array.isArray(manifest.hooks) ? manifest.hooks : [],
+                    default_priority: Number.isFinite(Number(manifest.defaultPriority ?? manifest.default_priority))
+                        ? Number(manifest.defaultPriority ?? manifest.default_priority)
+                        : 500,
                     config_schema: manifest.configSchema || {
                         plugin_id: String(manifest.id),
                         display_name: String(manifest.name || manifest.id),
@@ -490,7 +600,7 @@ fn run_js_actor(
                 if (!entry) throw new Error("plugin not mounted: " + key);
                 const fn = entry.instance && entry.instance[method];
                 if (typeof fn !== "function") {
-                    if (method === "onCommit") return "null";
+                    if (method === "onCommit" || method.startsWith("on")) return "null";
                     throw new Error("plugin '" + key + "' missing method '" + method + "'");
                 }
                 const args = [JSON.parse(a1)];

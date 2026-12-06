@@ -11,6 +11,9 @@ import subprocess
 import sys
 import threading
 import tomllib
+import tempfile
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +41,67 @@ DEFAULT_SLOTS: dict[str, str] = {
     "converter": "builtin.converter-basic",
     "layout": "builtin.layout-dynamic",
 }
+
+ALL_HOOK_KEYS: tuple[str, ...] = (
+    "raw_key",
+    "keymap",
+    "preedit",
+    "segmenter",
+    "convert_request",
+    "converter",
+    "layout",
+)
+
+SLOT_HOOKS: dict[str, list[tuple[str, str]]] = {
+    "keymap": [("raw_key", "Before Keymap"), ("keymap", "After Keymap")],
+    "preedit": [("preedit", "Middleware")],
+    "segmenter": [("segmenter", "Middleware")],
+    "converter": [("convert_request", "Before Converter"), ("converter", "Middleware")],
+    "layout": [("layout", "Middleware")],
+}
+
+HOOK_DISPLAY: dict[str, str] = {
+    "raw_key": "Before Keymap",
+    "keymap": "After Keymap",
+    "preedit": "Preedit",
+    "segmenter": "Segmenter",
+    "convert_request": "Before Converter",
+    "converter": "Converter",
+    "layout": "Layout",
+}
+
+HOOK_TO_SLOT: dict[str, str] = {
+    "raw_key": "keymap",
+    "keymap": "keymap",
+    "preedit": "preedit",
+    "segmenter": "segmenter",
+    "convert_request": "converter",
+    "converter": "converter",
+    "layout": "layout",
+}
+
+
+def insert_middleware_sorted(
+    current_ids: list[str],
+    new_id: str,
+    by_id: dict[str, dict[str, Any]],
+) -> list[str]:
+    if new_id in current_ids:
+        return list(current_ids)
+
+    def prio_of(pid: str) -> int:
+        return int((by_id.get(pid) or {}).get("default_priority", 500))
+
+    new_p = prio_of(new_id)
+    out = list(current_ids)
+    pos = len(out)
+    for idx, existing in enumerate(out):
+        ep = prio_of(existing)
+        if ep > new_p or (ep == new_p and existing > new_id):
+            pos = idx
+            break
+    out.insert(pos, new_id)
+    return out
 
 CATEGORY_LABELS: dict[str, tuple[str, str]] = {
     "Input Method": ("Input", "input-keyboard-symbolic"),
@@ -103,6 +167,24 @@ UI_CSS = b"""
   padding: 0;
 }
 """
+
+CARD_PAD = 12
+CARD_GAP = 8
+CARD_ICON_SIZE = 16
+CARD_ICON_GAP = 12
+CARD_INDENT = CARD_ICON_SIZE + CARD_ICON_GAP
+
+
+def apply_uniform_margins(widget: Gtk.Widget, pad: int = CARD_PAD) -> None:
+    widget.set_margin_top(pad)
+    widget.set_margin_bottom(pad)
+    widget.set_margin_start(pad)
+    widget.set_margin_end(pad)
+
+
+def make_uniform_pref_page() -> Adw.PreferencesPage:
+    page = Adw.PreferencesPage()
+    return page
 
 
 def get_config_dir() -> Path:
@@ -269,6 +351,7 @@ def load_config_toml(config_path: Path) -> dict[str, Any]:
     if not config_path.is_file():
         return {
             "slots": dict(DEFAULT_SLOTS),
+            "middlewares": {},
             "runtime": {"log_session_jsonl": False, "wasm_timeout_ms": 50},
             "plugins": {},
         }
@@ -278,6 +361,8 @@ def load_config_toml(config_path: Path) -> dict[str, Any]:
     if not isinstance(raw_slots, dict):
         raw_slots = {}
     data["slots"] = {k: raw_slots.get(k, v) for k, v in DEFAULT_SLOTS.items()}
+    raw_mw = data.get("middlewares", {})
+    data["middlewares"] = raw_mw if isinstance(raw_mw, dict) else {}
     data.setdefault("runtime", {})
     data.setdefault("plugins", {})
     return data
@@ -315,6 +400,16 @@ def dump_config_toml(data: dict[str, Any]) -> str:
     for slot_key, *_rest in SLOTS:
         val = slots.get(slot_key, DEFAULT_SLOTS[slot_key])
         lines.append(f"{slot_key} = {_toml_val(val)}")
+
+    middlewares = data.get("middlewares", {})
+    if isinstance(middlewares, dict):
+        non_empty_hooks = [
+            hk for hk in ALL_HOOK_KEYS if isinstance(middlewares.get(hk), list) and middlewares[hk]
+        ]
+        if non_empty_hooks:
+            lines.extend(["", "[middlewares]"])
+            for hk in non_empty_hooks:
+                lines.append(f"{hk} = {_toml_val(middlewares[hk])}")
 
     runtime = data.get("runtime", {})
     if runtime:
@@ -512,11 +607,8 @@ class KeyCaptureDialog(Adw.Window):
         self._shift_down = False
         self._other_key = False
 
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        box.set_margin_top(16)
-        box.set_margin_bottom(16)
-        box.set_margin_start(16)
-        box.set_margin_end(16)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=CARD_PAD)
+        apply_uniform_margins(box, CARD_PAD)
 
         header = Adw.HeaderBar()
         toolbar = Adw.ToolbarView()
@@ -594,10 +686,70 @@ class KeyCaptureDialog(Adw.Window):
         self.close()
 
 
+def open_add_source_dialog(
+    parent: Gtk.Window,
+    title: str,
+    entry_label: str,
+    folder_mode: bool,
+    on_submit: Any,
+) -> Adw.Dialog:
+    dlg = Adw.Dialog(title=title, content_width=440)
+    toolbar = Adw.ToolbarView()
+    hdr = Adw.HeaderBar()
+    cancel_btn = Gtk.Button(label="Cancel")
+    cancel_btn.connect("clicked", lambda *_: dlg.close())
+    hdr.pack_start(cancel_btn)
+
+    add_btn = Gtk.Button(label="Add")
+    add_btn.add_css_class("suggested-action")
+    hdr.pack_end(add_btn)
+    toolbar.add_top_bar(hdr)
+
+    body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=CARD_PAD)
+    apply_uniform_margins(body, CARD_PAD)
+    listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+    listbox.add_css_class("boxed-list")
+    entry = Adw.EntryRow(title=entry_label)
+    browse_btn = make_icon_button("folder-open-symbolic", tooltip="Browse")
+
+    def on_browse(*_args: Any) -> None:
+        fd = Gtk.FileDialog(title=title)
+
+        def done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                f = d.select_folder_finish(res) if folder_mode else d.open_finish(res)
+                if f and f.get_path():
+                    entry.set_text(f.get_path())
+            except GLib.Error:
+                pass
+
+        if folder_mode:
+            fd.select_folder(parent, None, done)
+        else:
+            fd.open(parent, None, done)
+
+    browse_btn.connect("clicked", on_browse)
+    entry.add_suffix(browse_btn)
+    listbox.append(entry)
+    body.append(listbox)
+    toolbar.set_content(body)
+    dlg.set_child(toolbar)
+
+    def submit(*_args: Any) -> None:
+        src = entry.get_text().strip()
+        dlg.close()
+        on_submit(src)
+
+    add_btn.connect("clicked", submit)
+    entry.connect("entry-activated", submit)
+    dlg.present(parent)
+    return dlg
+
+
 class ModuleManagerWindow(Adw.Window):
     def __init__(self, owner: KeybaySettingsWindow, initial_module_slug: str | None = None) -> None:
         super().__init__(transient_for=owner, modal=False, title="Modules")
-        self.set_default_size(680, 620)
+        self.set_default_size(680, 580)
         self._owner = owner
 
         self._nav = Adw.NavigationView()
@@ -607,30 +759,23 @@ class ModuleManagerWindow(Adw.Window):
 
         root_page = Adw.NavigationPage(title="Modules")
         toolbar = Adw.ToolbarView()
-        toolbar.add_top_bar(Adw.HeaderBar())
+        hdr = Adw.HeaderBar()
+        self._add_btn = make_icon_button("list-add-symbolic", "Add", "Add Module")
+        self._add_btn.connect("clicked", lambda *_: self.open_add_dialog())
+        hdr.pack_end(self._add_btn)
+        toolbar.add_top_bar(hdr)
+
         pref_page = Adw.PreferencesPage()
         toolbar.set_content(pref_page)
         root_page.set_child(toolbar)
         self._nav.add(root_page)
 
-        # Add group
-        add_grp = Adw.PreferencesGroup(title="Add")
-        self._import_row = Adw.EntryRow(title="Git URL / Path")
-        browse_btn = make_icon_button("folder-open-symbolic", tooltip="Browse")
-        browse_btn.connect("clicked", self._on_browse)
-        self._import_row.add_suffix(browse_btn)
-
-        self._import_btn = make_icon_button("list-add-symbolic", "Add", "Add")
-        self._import_btn.add_css_class("suggested-action")
-        self._import_btn.connect("clicked", lambda *_: self._start_import(self._import_row.get_text()))
-        self._import_row.add_suffix(self._import_btn)
-        add_grp.add(self._import_row)
-
+        self._busy_grp = Adw.PreferencesGroup()
         self._busy_row = Adw.ActionRow(title="Importing…")
         self._busy_row.add_prefix(Gtk.Spinner(spinning=True))
-        self._busy_row.set_visible(False)
-        add_grp.add(self._busy_row)
-        pref_page.add(add_grp)
+        self._busy_grp.add(self._busy_row)
+        self._busy_grp.set_visible(False)
+        pref_page.add(self._busy_grp)
 
         # Installed modules group
         self._list_grp = Adw.PreferencesGroup(title="Installed")
@@ -644,27 +789,23 @@ class ModuleManagerWindow(Adw.Window):
     def _toast(self, msg: str) -> None:
         self._toast_overlay.add_toast(Adw.Toast(title=msg))
 
-    def _on_browse(self, *_args: Any) -> None:
-        dlg = Gtk.FileDialog(title="Module Folder")
-
-        def done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
-            try:
-                f = d.select_folder_finish(res)
-                if f and f.get_path():
-                    self._import_row.set_text(f.get_path())
-            except GLib.Error:
-                pass
-
-        dlg.select_folder(self, None, done)
+    def open_add_dialog(self) -> Adw.Dialog:
+        return open_add_source_dialog(
+            self,
+            title="Add Module",
+            entry_label="Git URL / Path",
+            folder_mode=True,
+            on_submit=self._start_import,
+        )
 
     def _start_import(self, source: str) -> None:
         src = source.strip()
         if not src:
             self._toast("Missing path or URL")
             return
-        self._import_btn.set_sensitive(False)
+        self._add_btn.set_sensitive(False)
         self._busy_row.set_subtitle(GLib.markup_escape_text(src))
-        self._busy_row.set_visible(True)
+        self._busy_grp.set_visible(True)
 
         def worker() -> None:
             try:
@@ -676,13 +817,12 @@ class ModuleManagerWindow(Adw.Window):
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_import_done(self, slug: str | None, err: str | None) -> bool:
-        self._import_btn.set_sensitive(True)
-        self._busy_row.set_visible(False)
+        self._add_btn.set_sensitive(True)
+        self._busy_grp.set_visible(False)
         if err:
             self._toast(f"Failed: {err}")
         else:
             self._toast(f"Added: {slug}")
-            self._import_row.set_text("")
             self._owner.reload_all(trigger_ipc_reload=False)
             self.refresh()
         return False
@@ -754,14 +894,11 @@ class ModuleManagerWindow(Adw.Window):
             has_settings = self._has_module_settings(owned)
 
             row = Adw.PreferencesRow()
-            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            outer.set_margin_top(10)
-            outer.set_margin_bottom(10)
-            outer.set_margin_start(14)
-            outer.set_margin_end(14)
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=CARD_GAP)
+            apply_uniform_margins(outer, CARD_PAD)
 
-            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            top.append(Gtk.Image(icon_name="application-x-addon-symbolic", pixel_size=18))
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=CARD_ICON_GAP)
+            top.append(Gtk.Image(icon_name="application-x-addon-symbolic", pixel_size=CARD_ICON_SIZE))
 
             title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, hexpand=True)
             name_lbl = Gtk.Label(label=title, xalign=0)
@@ -806,7 +943,7 @@ class ModuleManagerWindow(Adw.Window):
                 orientation=Gtk.Orientation.HORIZONTAL,
                 spacing=4,
                 homogeneous=True,
-                margin_start=28,
+                margin_start=CARD_INDENT,
             )
             for sk, slot_lbl, _st, icon_name in SLOTS:
                 caps_strip.append(make_slot_badge(slot_lbl, icon_name, active=(sk in provided_set)))
@@ -850,6 +987,348 @@ class ModuleManagerWindow(Adw.Window):
         self._nav.push(nav_page)
 
 
+class PluginManagerWindow(Adw.Window):
+    def __init__(self, owner: KeybaySettingsWindow) -> None:
+        super().__init__(transient_for=owner, modal=False, title="Plugins")
+        self.set_default_size(640, 560)
+        self._owner = owner
+
+        self._toast_overlay = Adw.ToastOverlay()
+        self.set_content(self._toast_overlay)
+
+        toolbar = Adw.ToolbarView()
+        hdr = Adw.HeaderBar()
+        self._add_btn = make_icon_button("list-add-symbolic", "Add", "Add Plugin")
+        self._add_btn.connect("clicked", lambda *_: self.open_add_dialog())
+        hdr.pack_end(self._add_btn)
+        toolbar.add_top_bar(hdr)
+
+        pref_page = Adw.PreferencesPage()
+        toolbar.set_content(pref_page)
+        self._toast_overlay.set_child(toolbar)
+
+        self._busy_grp = Adw.PreferencesGroup()
+        self._busy_row = Adw.ActionRow(title="Installing…")
+        self._busy_row.add_prefix(Gtk.Spinner(spinning=True))
+        self._busy_grp.add(self._busy_row)
+        self._busy_grp.set_visible(False)
+        pref_page.add(self._busy_grp)
+
+        self._list_grp = Adw.PreferencesGroup(title="Plugins")
+        pref_page.add(self._list_grp)
+        self._rows: list[Gtk.Widget] = []
+
+        self.refresh()
+
+    def _toast(self, msg: str) -> None:
+        self._toast_overlay.add_toast(Adw.Toast(title=msg))
+
+    def open_add_dialog(self) -> Adw.Dialog:
+        return open_add_source_dialog(
+            self,
+            title="Add Plugin",
+            entry_label="URL / Path",
+            folder_mode=False,
+            on_submit=self._install_plugin_from_source,
+        )
+
+    def _user_plugin_files(self) -> dict[str, Path]:
+        pdir = self._owner._config_dir / "plugins"
+        if not pdir.is_dir():
+            return {}
+        return {
+            p.stem: p
+            for p in sorted(pdir.iterdir())
+            if p.is_file() and p.suffix in (".ts", ".js", ".mjs")
+        }
+
+    def _find_plugin_file(self, pid: str) -> Path | None:
+        pdir = self._owner._config_dir / "plugins"
+        if not pdir.is_dir():
+            return None
+        for f in sorted(pdir.iterdir()):
+            if f.is_file() and f.suffix in (".ts", ".js", ".mjs"):
+                if f.stem == pid:
+                    return f
+                try:
+                    txt = f.read_text(encoding="utf-8", errors="ignore")
+                    if f"'{pid}'" in txt or f'"{pid}"' in txt:
+                        return f
+                except OSError:
+                    pass
+        return None
+
+    def _copy_plugin_files(self, src_str: str) -> list[Path]:
+        plugins_dir = self._owner._config_dir / "plugins"
+        plugins_dir.mkdir(parents=True, exist_ok=True)
+        valid_exts = (".ts", ".js", ".mjs")
+
+        if src_str.startswith(("http://", "https://")):
+            parsed = urllib.parse.urlparse(src_str)
+            path_parts = [p for p in parsed.path.split("/") if p]
+            # Convert GitHub web blob URL to raw URL automatically
+            if parsed.netloc == "github.com" and len(path_parts) >= 5 and path_parts[2] == "blob":
+                raw_path = "/".join([path_parts[0], path_parts[1], *path_parts[3:]])
+                src_str = f"https://raw.githubusercontent.com/{raw_path}"
+                parsed = urllib.parse.urlparse(src_str)
+                path_parts = [p for p in parsed.path.split("/") if p]
+
+            is_git_repo = src_str.endswith(".git") or (
+                parsed.netloc in ("github.com", "gitlab.com", "codeberg.org")
+                and len(path_parts) == 2
+                and not Path(path_parts[-1]).suffix
+            )
+            if is_git_repo:
+                with tempfile.TemporaryDirectory(prefix="keybay-plugin-git-") as tmpd:
+                    proc = subprocess.run(
+                        ["git", "clone", "--depth", "1", src_str, tmpd],
+                        text=True,
+                        capture_output=True,
+                        timeout=60,
+                    )
+                    if proc.returncode != 0:
+                        raise RuntimeError(proc.stderr.strip() or f"git clone failed ({proc.returncode})")
+                    copied: list[Path] = []
+                    root = Path(tmpd)
+                    for cand_dir in (root / "plugins", root / "examples" / "plugins", root):
+                        if not cand_dir.is_dir():
+                            continue
+                        for f in sorted(cand_dir.iterdir()):
+                            if (
+                                f.is_file()
+                                and f.suffix in valid_exts
+                                and not f.name.endswith(".d.ts")
+                            ):
+                                dest = plugins_dir / f.name
+                                shutil.copy2(f, dest)
+                                copied.append(dest)
+                    if not copied:
+                        raise RuntimeError("No .ts/.js plugin files found in repo")
+                    return copied
+
+            req = urllib.request.Request(src_str, headers={"User-Agent": "Keybay-Settings/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = resp.read()
+            text = data.decode("utf-8")
+            name = Path(urllib.parse.unquote(parsed.path)).name
+            if not name.endswith(valid_exts) or name.endswith(".d.ts"):
+                name = (Path(name).stem or "plugin") + ".ts"
+            dest = plugins_dir / name
+            dest.write_text(text, encoding="utf-8")
+            return [dest]
+
+        clean = src_str[7:] if src_str.startswith("file://") else src_str
+        src_path = Path(clean).expanduser()
+        if src_path.is_dir():
+            copied = []
+            for f in sorted(src_path.iterdir()):
+                if f.is_file() and f.suffix in valid_exts and not f.name.endswith(".d.ts"):
+                    dest = plugins_dir / f.name
+                    shutil.copy2(f, dest)
+                    copied.append(dest)
+            if not copied:
+                raise RuntimeError(f"No plugins in {src_path}")
+            return copied
+
+        if not src_path.is_file():
+            raise RuntimeError(f"Not found: {src_path}")
+        if src_path.suffix not in valid_exts or src_path.name.endswith(".d.ts"):
+            raise RuntimeError("Unsupported file (.ts / .js / .mjs)")
+        dest = plugins_dir / src_path.name
+        shutil.copy2(src_path, dest)
+        return [dest]
+
+    def _install_plugin_from_source(self, source: str, async_mode: bool = True) -> None:
+        src_str = source.strip()
+        if not src_str:
+            self._toast("Missing URL or path")
+            return
+
+        if not async_mode:
+            try:
+                copied = self._copy_plugin_files(src_str)
+                self._finish_plugin_install(copied, None)
+            except Exception as exc:
+                self._finish_plugin_install([], str(exc))
+            return
+
+        self._add_btn.set_sensitive(False)
+        self._busy_row.set_subtitle(GLib.markup_escape_text(src_str))
+        self._busy_grp.set_visible(True)
+
+        def worker() -> None:
+            try:
+                copied = self._copy_plugin_files(src_str)
+                GLib.idle_add(self._finish_plugin_install, copied, None)
+            except Exception as exc:
+                GLib.idle_add(self._finish_plugin_install, [], str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_plugin_install(self, copied: list[Path], err: str | None) -> bool:
+        self._add_btn.set_sensitive(True)
+        self._busy_grp.set_visible(False)
+        if err:
+            self._toast(f"Failed: {err}")
+            return False
+
+        before_ids = {p["id"] for p in self._owner._catalog.get("plugins", [])}
+        self._owner.reload_all(trigger_ipc_reload=True)
+        after_plugins = self._owner._catalog.get("plugins", [])
+        by_id = {p["id"]: p for p in after_plugins}
+
+        added_names: list[str] = []
+        dest_set = set(copied)
+        for p in after_plugins:
+            if p["id"] not in before_ids or self._find_plugin_file(p["id"]) in dest_set:
+                for hk in p.get("hooks") or []:
+                    sk = HOOK_TO_SLOT.get(hk, hk)
+                    self._owner._add_middleware(sk, hk, p["id"], by_id)
+                added_names.append(p.get("name", p["id"]))
+
+        label = ", ".join(added_names) if added_names else ", ".join(p.name for p in copied)
+        self._toast(f"Added: {label}")
+        self.refresh()
+        return False
+
+    def _confirm_remove_plugin(self, pid: str, name: str, file_path: Path) -> None:
+        dlg = Adw.AlertDialog(heading="Remove", body=f"{name} ({pid})")
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("delete", "Remove")
+        dlg.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+
+        def on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp != "delete":
+                return
+            try:
+                mw_cfg = self._owner._config.setdefault("middlewares", {})
+                for hk in ALL_HOOK_KEYS:
+                    cur = list(mw_cfg.get(hk) or [])
+                    if pid in cur:
+                        mw_cfg[hk] = [x for x in cur if x != pid]
+                self._owner._save_now()
+                file_path.unlink(missing_ok=True)
+                self._toast(f"Removed: {pid}")
+                self._owner.reload_all(trigger_ipc_reload=True)
+                self.refresh()
+            except Exception as exc:
+                self._toast(f"Failed: {exc}")
+
+        dlg.connect("response", on_resp)
+        dlg.present(self)
+
+    def refresh(self) -> None:
+        for r in self._rows:
+            self._list_grp.remove(r)
+        self._rows.clear()
+
+        plugins = self._owner._catalog.get("plugins", [])
+        by_id = {p["id"]: p for p in plugins}
+        mw_plugins = [p for p in plugins if (p.get("hooks") or [])]
+        if not mw_plugins:
+            empty = Adw.ActionRow(title="No Plugins")
+            empty.add_prefix(Gtk.Image(icon_name="insert-object-symbolic"))
+            self._list_grp.add(empty)
+            self._rows.append(empty)
+            return
+
+        mw_cfg = self._owner._config.get("middlewares", {})
+        for p in mw_plugins:
+            pid = p["id"]
+            name = p.get("name", pid)
+            prio = p.get("default_priority", 500)
+            hooks = list(p.get("hooks") or [])
+            user_file = None if pid.startswith("builtin.") else self._find_plugin_file(pid)
+
+            schema = p.get("config_schema") or {}
+            has_opts = any(not is_module_scoped_field(f) for f in (schema.get("fields") or [])) or any(
+                not is_module_scoped_action(a) for a in (schema.get("custom_actions") or [])
+            )
+
+            row = Adw.PreferencesRow()
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=CARD_GAP)
+            apply_uniform_margins(outer, CARD_PAD)
+
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=CARD_ICON_GAP)
+            top.append(Gtk.Image(icon_name="insert-object-symbolic", pixel_size=CARD_ICON_SIZE))
+
+            title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, hexpand=True)
+            name_lbl = Gtk.Label(label=name, xalign=0)
+            name_lbl.add_css_class("heading")
+            name_lbl.set_ellipsize(3)
+            title_box.append(name_lbl)
+            meta_lbl = Gtk.Label(label=f"{pid} · p{prio}")
+            meta_lbl.add_css_class("dim-label")
+            meta_lbl.add_css_class("caption")
+            title_box.append(meta_lbl)
+            if user_file is not None:
+                title_box.set_tooltip_text(str(user_file))
+            top.append(title_box)
+
+            actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+            cfg_btn = make_icon_button("emblem-system-symbolic", tooltip="Settings")
+            cfg_btn.add_css_class("flat")
+            cfg_btn.add_css_class("keybay-square-btn")
+            cfg_btn.set_sensitive(has_opts)
+            cfg_btn.connect(
+                "clicked",
+                lambda _b, m=p: self._owner._open_middleware_settings_dialog(m, parent=self),
+            )
+            actions.append(cfg_btn)
+
+            rem_btn = make_icon_button("user-trash-symbolic", tooltip="Remove")
+            rem_btn.add_css_class("flat")
+            rem_btn.add_css_class("destructive-action")
+            rem_btn.add_css_class("keybay-square-btn")
+            rem_btn.set_sensitive(user_file is not None)
+            if user_file is not None:
+                rem_btn.connect(
+                    "clicked",
+                    lambda _b, i=pid, n=name, f=user_file: self._confirm_remove_plugin(i, n, f),
+                )
+            actions.append(rem_btn)
+
+            top.append(actions)
+            outer.append(top)
+
+            hooks_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12, margin_start=CARD_INDENT)
+            for hk in hooks:
+                lbl_txt = HOOK_DISPLAY.get(hk, hk)
+                sk = HOOK_TO_SLOT.get(hk, hk)
+                active_list = list(mw_cfg.get(hk) or [])
+                active = pid in active_list
+
+                pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                pill.set_valign(Gtk.Align.CENTER)
+                hlbl = Gtk.Label(label=lbl_txt)
+                hlbl.add_css_class("caption")
+                sw = Gtk.Switch(active=active, valign=Gtk.Align.CENTER)
+
+                def on_toggle(
+                    s: Gtk.Switch,
+                    _p: Any,
+                    hook_key: str = hk,
+                    slot_key: str = sk,
+                    plugin_id: str = pid,
+                ) -> None:
+                    cur = list(self._owner._config.setdefault("middlewares", {}).get(hook_key) or [])
+                    if s.get_active() and plugin_id not in cur:
+                        self._owner._add_middleware(slot_key, hook_key, plugin_id, by_id)
+                    elif not s.get_active() and plugin_id in cur:
+                        self._owner._remove_middleware(slot_key, hook_key, cur.index(plugin_id))
+
+                sw.connect("notify::active", on_toggle)
+                pill.append(hlbl)
+                pill.append(sw)
+                hooks_box.append(pill)
+
+            outer.append(hooks_box)
+            row.set_child(outer)
+            self._list_grp.add(row)
+            self._rows.append(row)
+
+
 class KeybaySettingsWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application, config_dir: Path) -> None:
         super().__init__(application=app, title="Keybay", icon_name="dev.keybay.Settings")
@@ -868,6 +1347,7 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
         self._save_timer_id: int | None = None
         self._rebuilding = False
         self._manager_win: ModuleManagerWindow | None = None
+        self._plugin_mgr_win: PluginManagerWindow | None = None
         self._general_dlg: Adw.PreferencesDialog | None = None
         self._status_row: Adw.ActionRow | None = None
         self._status_icon: Gtk.Image | None = None
@@ -876,9 +1356,18 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
         self._stack = Adw.ViewStack()
 
         header = Adw.HeaderBar()
-        hdr_app_icon = Gtk.Image(icon_name="dev.keybay.Settings", pixel_size=22, margin_start=4)
-        header.pack_start(hdr_app_icon)
-        header.set_title_widget(Adw.WindowTitle(title="Keybay"))
+        header.set_title_widget(Gtk.Box())
+        hdr_brand = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=8,
+            valign=Gtk.Align.CENTER,
+            margin_start=6,
+        )
+        hdr_brand.append(Gtk.Image(icon_name="dev.keybay.Settings", pixel_size=22))
+        hdr_title = Gtk.Label(label="Keybay")
+        hdr_title.add_css_class("heading")
+        hdr_brand.append(hdr_title)
+        header.pack_start(hdr_brand)
 
         hdr_reload_btn = Gtk.Button(
             icon_name="view-refresh-symbolic",
@@ -891,6 +1380,10 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
         hdr_modules_btn = make_icon_button("application-x-addon-symbolic", "Modules", "Manage Modules")
         hdr_modules_btn.connect("clicked", lambda *_: self.open_module_manager())
         header.pack_end(hdr_modules_btn)
+
+        hdr_plugins_btn = make_icon_button("insert-object-symbolic", "Plugins", "Manage Plugins")
+        hdr_plugins_btn.connect("clicked", lambda *_: self.open_plugin_manager())
+        header.pack_end(hdr_plugins_btn)
 
         hdr_general_btn = Gtk.Button(
             icon_name="emblem-system-symbolic",
@@ -951,6 +1444,14 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
             if module_slug:
                 self._manager_win.open_module_settings(module_slug)
             self._manager_win.present()
+
+    def open_plugin_manager(self) -> None:
+        if self._plugin_mgr_win is None or not self._plugin_mgr_win.get_visible():
+            self._plugin_mgr_win = PluginManagerWindow(self)
+            self._plugin_mgr_win.present()
+        else:
+            self._plugin_mgr_win.refresh()
+            self._plugin_mgr_win.present()
 
     def open_general_dialog(self) -> None:
         if self._general_dlg is not None:
@@ -1016,6 +1517,8 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
         self._rebuild_ui()
         if self._manager_win is not None and self._manager_win.get_visible():
             self._manager_win.refresh()
+        if self._plugin_mgr_win is not None and self._plugin_mgr_win.get_visible():
+            self._plugin_mgr_win.refresh()
 
     def _update_status_row(self) -> None:
         if self._status_row is None or self._status_icon is None:
@@ -1085,7 +1588,199 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
             groups = self._build_plugin_groups(meta, scope="slot")
             for grp in groups:
                 page.add(grp)
-            self._slot_schema_groups[slot_key] = groups
+            self._slot_schema_groups[slot_key].extend(groups)
+
+        mw_groups = self._build_middleware_groups(slot_key, plugins, by_id)
+        for grp in mw_groups:
+            page.add(grp)
+        self._slot_schema_groups[slot_key].extend(mw_groups)
+
+    def _build_middleware_groups(
+        self,
+        slot_key: str,
+        plugins: list[dict[str, Any]],
+        by_id: dict[str, dict[str, Any]],
+    ) -> list[Adw.PreferencesGroup]:
+        hook_defs = SLOT_HOOKS.get(slot_key, [])
+        mw_cfg = self._config.setdefault("middlewares", {})
+        built: list[Adw.PreferencesGroup] = []
+
+        for hook_key, hook_title in hook_defs:
+            active_ids: list[str] = list(mw_cfg.get(hook_key) or [])
+            candidates = [p for p in plugins if hook_key in (p.get("hooks") or [])]
+            unused = [p for p in candidates if p["id"] not in active_ids]
+            if not active_ids and not candidates:
+                continue
+
+            grp = Adw.PreferencesGroup(title=hook_title)
+
+            if unused:
+                pop_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                pop_box.set_margin_top(6)
+                pop_box.set_margin_bottom(6)
+                pop_box.set_margin_start(6)
+                pop_box.set_margin_end(6)
+                pop = Gtk.Popover(child=pop_box)
+
+                for cand in unused:
+                    cid = cand["id"]
+                    cname = cand.get("name", cid)
+                    prio = cand.get("default_priority", 500)
+                    item_btn = Gtk.Button()
+                    item_btn.add_css_class("flat")
+                    row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    lbl = Gtk.Label(label=cname, xalign=0, hexpand=True)
+                    prio_lbl = Gtk.Label(label=str(prio))
+                    prio_lbl.add_css_class("dim-label")
+                    prio_lbl.add_css_class("caption")
+                    row_box.append(lbl)
+                    row_box.append(prio_lbl)
+                    item_btn.set_child(row_box)
+                    item_btn.set_tooltip_text(cid)
+                    item_btn.connect(
+                        "clicked",
+                        lambda _b, hk=hook_key, pid=cid, p=pop: (
+                            p.popdown(),
+                            self._add_middleware(slot_key, hk, pid, by_id),
+                        ),
+                    )
+                    pop_box.append(item_btn)
+
+                add_btn = Gtk.MenuButton(
+                    icon_name="list-add-symbolic",
+                    popover=pop,
+                    tooltip_text="Add Middleware",
+                )
+                add_btn.add_css_class("flat")
+                add_btn.add_css_class("keybay-square-btn")
+                grp.set_header_suffix(add_btn)
+
+            if not active_ids:
+                empty = Adw.ActionRow(title="None")
+                empty.add_prefix(Gtk.Image(icon_name="application-x-addon-symbolic"))
+                empty.add_css_class("dim-label")
+                grp.add(empty)
+            else:
+                total = len(active_ids)
+                for idx, pid in enumerate(active_ids):
+                    pmeta = by_id.get(pid)
+                    pname = pmeta.get("name", pid) if pmeta else pid
+                    row = Adw.ActionRow(
+                        title=GLib.markup_escape_text(pname),
+                        subtitle=GLib.markup_escape_text(f"#{idx + 1} · {pid}"),
+                    )
+                    row.add_prefix(Gtk.Image(icon_name="application-x-addon-symbolic"))
+
+                    actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+                    actions.set_valign(Gtk.Align.CENTER)
+
+                    up_btn = make_icon_button("go-up-symbolic", tooltip="Move Up")
+                    up_btn.add_css_class("flat")
+                    up_btn.add_css_class("keybay-square-btn")
+                    up_btn.set_sensitive(idx > 0)
+                    up_btn.connect(
+                        "clicked",
+                        lambda _b, hk=hook_key, i=idx: self._move_middleware(slot_key, hk, i, -1),
+                    )
+                    actions.append(up_btn)
+
+                    dn_btn = make_icon_button("go-down-symbolic", tooltip="Move Down")
+                    dn_btn.add_css_class("flat")
+                    dn_btn.add_css_class("keybay-square-btn")
+                    dn_btn.set_sensitive(idx + 1 < total)
+                    dn_btn.connect(
+                        "clicked",
+                        lambda _b, hk=hook_key, i=idx: self._move_middleware(slot_key, hk, i, 1),
+                    )
+                    actions.append(dn_btn)
+
+                    if pmeta:
+                        schema = pmeta.get("config_schema") or {}
+                        has_opts = any(
+                            not is_module_scoped_field(f) for f in (schema.get("fields") or [])
+                        ) or any(
+                            not is_module_scoped_action(a)
+                            for a in (schema.get("custom_actions") or [])
+                        )
+                        if has_opts:
+                            cfg_btn = make_icon_button("emblem-system-symbolic", tooltip="Settings")
+                            cfg_btn.add_css_class("flat")
+                            cfg_btn.add_css_class("keybay-square-btn")
+                            cfg_btn.connect(
+                                "clicked",
+                                lambda _b, m=pmeta: self._open_middleware_settings_dialog(m),
+                            )
+                            actions.append(cfg_btn)
+
+                    rem_btn = make_icon_button("user-trash-symbolic", tooltip="Remove")
+                    rem_btn.add_css_class("flat")
+                    rem_btn.add_css_class("destructive-action")
+                    rem_btn.add_css_class("keybay-square-btn")
+                    rem_btn.connect(
+                        "clicked",
+                        lambda _b, hk=hook_key, i=idx: self._remove_middleware(slot_key, hk, i),
+                    )
+                    actions.append(rem_btn)
+
+                    row.add_suffix(actions)
+                    grp.add(row)
+
+            built.append(grp)
+        return built
+
+    def _add_middleware(
+        self,
+        slot_key: str,
+        hook_key: str,
+        plugin_id: str,
+        by_id: dict[str, dict[str, Any]],
+    ) -> None:
+        mw = self._config.setdefault("middlewares", {})
+        cur = list(mw.get(hook_key) or [])
+        mw[hook_key] = insert_middleware_sorted(cur, plugin_id, by_id)
+        self._save_now()
+        GLib.idle_add(self._refresh_after_slot_change, slot_key)
+        if self._plugin_mgr_win is not None and self._plugin_mgr_win.get_visible():
+            GLib.idle_add(lambda: (self._plugin_mgr_win.refresh(), False)[1])
+
+    def _move_middleware(self, slot_key: str, hook_key: str, idx: int, delta: int) -> None:
+        mw = self._config.setdefault("middlewares", {})
+        cur = list(mw.get(hook_key) or [])
+        target = idx + delta
+        if 0 <= idx < len(cur) and 0 <= target < len(cur):
+            cur[idx], cur[target] = cur[target], cur[idx]
+            mw[hook_key] = cur
+            self._save_now()
+            GLib.idle_add(self._refresh_after_slot_change, slot_key)
+
+    def _remove_middleware(self, slot_key: str, hook_key: str, idx: int) -> None:
+        mw = self._config.setdefault("middlewares", {})
+        cur = list(mw.get(hook_key) or [])
+        if 0 <= idx < len(cur):
+            cur.pop(idx)
+            mw[hook_key] = cur
+            self._save_now()
+            GLib.idle_add(self._refresh_after_slot_change, slot_key)
+            if self._plugin_mgr_win is not None and self._plugin_mgr_win.get_visible():
+                GLib.idle_add(lambda: (self._plugin_mgr_win.refresh(), False)[1])
+
+    def _open_middleware_settings_dialog(
+        self,
+        meta: dict[str, Any],
+        parent: Gtk.Window | None = None,
+    ) -> None:
+        title = meta.get("name") or meta.get("id") or "Middleware"
+        dlg = Adw.PreferencesDialog(
+            title=title,
+            search_enabled=False,
+            content_width=440,
+            content_height=380,
+        )
+        page = Adw.PreferencesPage()
+        for grp in self._build_plugin_groups(meta, scope="slot"):
+            page.add(grp)
+        dlg.add(page)
+        dlg.present(parent or self)
 
     def _rebuild_ui(self) -> None:
         self._rebuilding = True

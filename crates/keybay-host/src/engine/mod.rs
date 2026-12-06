@@ -13,7 +13,8 @@ use anyhow::{Context, Result, anyhow};
 use keybay_js::{JsEngine, JsHostBridge, JsPluginHandle};
 use keybay_kernel::{
     ActiveSlots, Candidate, ConfigSchema, EffectRegistry, InputMode, Intent, Kernel, KeybayConfig,
-    PluginMetadata, RawKeyEvent, RenderSnapshot, SessionPhase, SessionState, SlotKind, SlotsConfig,
+    MiddlewaresConfig, PluginMetadata, RawKeyEvent, RenderSnapshot, SessionPhase, SessionState,
+    SlotKind, SlotsConfig,
 };
 use keybay_wasm::{WasmEngine, WasmHostBridge, WasmPluginHandle};
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -40,6 +41,8 @@ pub type WakeupCallback = Arc<dyn Fn(u64) + Send + Sync>;
 pub struct EngineStatus {
     pub generation: u64,
     pub active_slots: HashMap<String, String>,
+    #[serde(default)]
+    pub active_middlewares: MiddlewaresConfig,
     pub faulted_slots: Vec<String>,
     pub native_services: Vec<String>,
     pub last_reload_error: Option<String>,
@@ -49,6 +52,8 @@ pub struct EngineStatus {
 pub struct PluginCatalog {
     pub plugins: Vec<PluginMetadata>,
     pub active_slots: SlotsConfig,
+    #[serde(default)]
+    pub active_middlewares: MiddlewaresConfig,
     pub status: EngineStatus,
 }
 
@@ -309,6 +314,29 @@ impl KeybayEngine {
         )?;
         let layout = self.bind_layout(&config.slots.layout, &loaded_js)?;
 
+        for mw_spec in config.middlewares.all_unique_ids() {
+            if loaded_js.contains_key(&mw_spec) {
+                continue;
+            }
+            match self.resolve_and_load_plugin(
+                &mw_spec,
+                gen_id,
+                &config,
+                &search_dirs,
+                &bridge,
+                &effects,
+            )? {
+                LoadedPlugin::Js(handle) => {
+                    schemas.push(handle.metadata.config_schema.clone());
+                    loaded_js.insert(mw_spec, handle);
+                }
+                LoadedPlugin::Wasm(_) => {
+                    anyhow::bail!("middleware '{mw_spec}' must be a JS/TS plugin");
+                }
+            }
+        }
+        let middlewares = self.bind_middlewares(&config, &loaded_js)?;
+
         let new_gen = Arc::new(LoadedGeneration {
             id: gen_id,
             config,
@@ -333,6 +361,7 @@ impl KeybayEngine {
                     primary: layout,
                     faulted: AtomicBool::new(false),
                 }),
+                middlewares,
             },
             schemas,
             wasm_plugins: loaded_wasm,
@@ -613,6 +642,7 @@ impl KeybayEngine {
             .expect("error lock poisoned")
             .clone();
         let mut active_slots = HashMap::new();
+        let mut active_middlewares = MiddlewaresConfig::default();
         let mut gen_id = 0;
         let mut services = self.native_registry.list_ids();
         if let Some(active_gen) = gen_opt {
@@ -622,6 +652,7 @@ impl KeybayEngine {
             active_slots.insert("segmenter".into(), active_gen.slots.segmenter.id().to_string());
             active_slots.insert("converter".into(), active_gen.slots.converter.id().to_string());
             active_slots.insert("layout".into(), active_gen.slots.layout.id().to_string());
+            active_middlewares = active_gen.config.middlewares.clone();
             for k in active_gen.native_services.keys() {
                 if !services.contains(k) {
                     services.push(k.clone());
@@ -631,6 +662,7 @@ impl KeybayEngine {
         EngineStatus {
             generation: gen_id,
             active_slots,
+            active_middlewares,
             faulted_slots: Vec::new(),
             native_services: services,
             last_reload_error: last_err,
@@ -665,6 +697,7 @@ impl KeybayEngine {
             });
 
         let active_slots = config.slots.clone();
+        let active_middlewares = config.middlewares.clone();
         let mut plugins = Vec::new();
         let mut seen_ids = HashSet::new();
 
@@ -675,6 +708,7 @@ impl KeybayEngine {
         PluginCatalog {
             plugins,
             active_slots,
+            active_middlewares,
             status: self.status(),
         }
     }

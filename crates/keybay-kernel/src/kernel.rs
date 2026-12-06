@@ -4,8 +4,8 @@ use anyhow::Result;
 
 use crate::slots::{
     Candidate, CommittedSegment, ConvertRequest, ConverterSlot, DeletionRange, KeymapAction,
-    KeymapSlot, LayoutSlot, PreeditBuffer, PreeditOp, PreeditSlot, RawKeyEvent, RenderSnapshot,
-    Segment, SegmenterSlot, SessionIntentContext, StyledSpan,
+    KeymapSlot, LayoutSlot, MiddlewarePipeline, PreeditBuffer, PreeditOp, PreeditSlot, RawKeyEvent,
+    RenderSnapshot, Segment, SegmenterSlot, SessionIntentContext, StyledSpan,
 };
 use crate::state::{InputMode, Intent, SessionPhase, SessionState};
 use crate::translit::{to_hiragana, transliterate_text};
@@ -17,6 +17,7 @@ pub struct ActiveSlots {
     pub segmenter: Arc<dyn SegmenterSlot>,
     pub converter: Arc<dyn ConverterSlot>,
     pub layout: Arc<dyn LayoutSlot>,
+    pub middlewares: MiddlewarePipeline,
 }
 
 /// Pure Kernel orchestrating the 5 single-active slots over a SessionState.
@@ -29,7 +30,10 @@ impl Kernel {
         key: &RawKeyEvent,
     ) -> Result<RenderSnapshot> {
         let snap = state.snapshot();
-        match slots.keymap.handle_key(key, &snap)? {
+        let effective_key = slots.middlewares.run_raw_key(key.clone(), &snap)?;
+        let action = slots.keymap.handle_key(&effective_key, &snap)?;
+        let effective_action = slots.middlewares.run_keymap(action, &snap)?;
+        match effective_action {
             KeymapAction::PassThrough => Ok(RenderSnapshot {
                 consumed: false,
                 epoch: state.epoch,
@@ -86,6 +90,7 @@ impl Kernel {
         let mut snap = state.snapshot();
         snap.mode_changed = state.mode != prev_mode || mode_intent;
         let mut render = slots.layout.render(&snap)?;
+        render = slots.middlewares.run_layout(render, &snap)?;
         render.consumed = any_consumed;
         render.epoch = state.epoch;
         if last_deletion.is_some() {
@@ -190,10 +195,11 @@ impl Kernel {
                 } else {
                     state.typed_keys = None;
                 }
-                let updated = slots
-                    .preedit
-                    .apply_edit(&state.preedit, PreeditOp::InsertChar(text.clone()))?;
-                state.preedit = updated;
+                Self::apply_preedit_edit(
+                    slots,
+                    state,
+                    PreeditOp::InsertChar(text.clone()),
+                )?;
                 if state.preedit.text.is_empty() && state.preedit.raw.is_empty() {
                     state.clear_composition();
                 } else {
@@ -220,10 +226,7 @@ impl Kernel {
                 } else {
                     state.typed_keys = None;
                 }
-                let updated = slots
-                    .preedit
-                    .apply_edit(&state.preedit, PreeditOp::Backspace)?;
-                state.preedit = updated;
+                Self::apply_preedit_edit(slots, state, PreeditOp::Backspace)?;
                 if state.preedit.text.is_empty() && state.preedit.raw.is_empty() {
                     state.clear_composition();
                 } else {
@@ -241,10 +244,7 @@ impl Kernel {
                     state.locked_splits.clear();
                     state.invalidate_suggest_cache();
                 }
-                let updated = slots
-                    .preedit
-                    .apply_edit(&state.preedit, PreeditOp::Delete)?;
-                state.preedit = updated;
+                Self::apply_preedit_edit(slots, state, PreeditOp::Delete)?;
                 if state.preedit.text.is_empty() && state.preedit.raw.is_empty() {
                     state.clear_composition();
                 } else {
@@ -255,28 +255,20 @@ impl Kernel {
             }
             Intent::MoveCursor { delta } => {
                 state.epoch += 1;
-                let updated = slots
-                    .preedit
-                    .apply_edit(&state.preedit, PreeditOp::MoveCursor(*delta))?;
-                state.preedit = updated;
+                Self::apply_preedit_edit(slots, state, PreeditOp::MoveCursor(*delta))?;
                 Self::resegment_and_suggest(slots, state)?;
                 Ok(None)
             }
             Intent::CursorHome => {
                 state.epoch += 1;
-                let updated = slots
-                    .preedit
-                    .apply_edit(&state.preedit, PreeditOp::MoveCursor(-(state.preedit.cursor_char as i32)))?;
-                state.preedit = updated;
+                let back = -(state.slot_preedit.cursor_char as i32);
+                Self::apply_preedit_edit(slots, state, PreeditOp::MoveCursor(back))?;
                 Self::resegment_and_suggest(slots, state)?;
                 Ok(None)
             }
             Intent::CursorEnd => {
                 state.epoch += 1;
-                let updated = slots
-                    .preedit
-                    .apply_edit(&state.preedit, PreeditOp::MoveCursor(i32::MAX / 2))?;
-                state.preedit = updated;
+                Self::apply_preedit_edit(slots, state, PreeditOp::MoveCursor(i32::MAX / 2))?;
                 Self::resegment_and_suggest(slots, state)?;
                 Ok(None)
             }
@@ -285,10 +277,8 @@ impl Kernel {
                 if state.preedit.text.is_empty() && state.preedit.raw.is_empty() {
                     return Ok(None);
                 }
-                if !state.preedit.raw.is_empty() {
-                    state.preedit = slots
-                        .preedit
-                        .apply_edit(&state.preedit, PreeditOp::CommitRaw)?;
+                if !state.slot_preedit.raw.is_empty() || !state.preedit.raw.is_empty() {
+                    Self::apply_preedit_edit(slots, state, PreeditOp::CommitRaw)?;
                 }
                 state.phase = SessionPhase::Converting;
                 Self::resegment_and_convert(slots, state, false)?;
@@ -327,10 +317,8 @@ impl Kernel {
                     Self::refresh_converting_preview(state);
                     return Ok(None);
                 }
-                if !state.preedit.raw.is_empty() {
-                    state.preedit = slots
-                        .preedit
-                        .apply_edit(&state.preedit, PreeditOp::CommitRaw)?;
+                if !state.slot_preedit.raw.is_empty() || !state.preedit.raw.is_empty() {
+                    Self::apply_preedit_edit(slots, state, PreeditOp::CommitRaw)?;
                 }
                 state.phase = SessionPhase::Converting;
                 Self::resegment_and_convert(slots, state, false)?;
@@ -517,10 +505,8 @@ impl Kernel {
                 if state.preedit.text.is_empty() && state.preedit.raw.is_empty() {
                     return Ok(None);
                 }
-                if !state.preedit.raw.is_empty() {
-                    state.preedit = slots
-                        .preedit
-                        .apply_edit(&state.preedit, PreeditOp::CommitRaw)?;
+                if !state.slot_preedit.raw.is_empty() || !state.preedit.raw.is_empty() {
+                    Self::apply_preedit_edit(slots, state, PreeditOp::CommitRaw)?;
                 }
                 if state.phase == SessionPhase::Converting
                     && !state.segments.is_empty()
@@ -567,6 +553,7 @@ impl Kernel {
                         text: converted.clone(),
                         cursor_char: char_len,
                     };
+                    state.slot_preedit = state.preedit.clone();
                     state.preedit_spans = None;
                     state.preedit_cursor_byte = None;
                     state.live_commit_text = None;
@@ -624,6 +611,22 @@ impl Kernel {
 
     fn resegment_and_suggest(slots: &ActiveSlots, state: &mut SessionState) -> Result<()> {
         Self::resegment_and_convert(slots, state, true)
+    }
+
+    fn apply_preedit_edit(
+        slots: &ActiveSlots,
+        state: &mut SessionState,
+        op: PreeditOp,
+    ) -> Result<()> {
+        let updated_slot = slots.preedit.apply_edit(&state.slot_preedit, op)?;
+        state.slot_preedit = updated_slot.clone();
+        state.preedit = if slots.middlewares.preedit.is_empty() {
+            updated_slot
+        } else {
+            let snap = state.snapshot();
+            slots.middlewares.run_preedit(updated_slot, &snap)?
+        };
+        Ok(())
     }
 
     fn apply_composing_spans(
@@ -696,9 +699,15 @@ impl Kernel {
             }]
         } else {
             let cursor_byte = Self::cursor_byte_in(&state.preedit.text, state.preedit.cursor_char);
-            slots
+            let segs = slots
                 .segmenter
-                .segment(&state.preedit.text, cursor_byte, &state.locked_splits)?
+                .segment(&state.preedit.text, cursor_byte, &state.locked_splits)?;
+            if slots.middlewares.segmenter.is_empty() {
+                segs
+            } else {
+                let snap = state.snapshot();
+                slots.middlewares.run_segmenter(segs, &snap)?
+            }
         };
         if segments.is_empty() {
             segments.push(Segment {
@@ -712,7 +721,7 @@ impl Kernel {
             state.active_segment = segments.len().saturating_sub(1);
         }
 
-        let req = ConvertRequest {
+        let mut req = ConvertRequest {
             segments: segments.clone(),
             active_segment: state.active_segment,
             surrounding_text: state.surrounding_text.clone(),
@@ -721,7 +730,20 @@ impl Kernel {
             is_suggest,
             mode: state.mode.clone(),
         };
-        let out = slots.converter.convert(&req)?;
+        let needs_snap = !slots.middlewares.convert_request.is_empty()
+            || !slots.middlewares.converter.is_empty();
+        let state_snap = needs_snap.then(|| state.snapshot());
+        if let Some(ref snap) = state_snap
+            && !slots.middlewares.convert_request.is_empty()
+        {
+            req = slots.middlewares.run_convert_request(req, snap)?;
+        }
+        let mut out = slots.converter.convert(&req)?;
+        if let Some(ref snap) = state_snap
+            && !slots.middlewares.converter.is_empty()
+        {
+            out = slots.middlewares.run_converter(out, &req, snap)?;
+        }
         let seg_count = segments.len();
         state.segments = segments;
         state.segment_candidates = out.segment_candidates;
@@ -904,10 +926,8 @@ impl Kernel {
             state.clear_composition();
             return Ok(None);
         }
-        if !state.preedit.raw.is_empty() {
-            state.preedit = slots
-                .preedit
-                .apply_edit(&state.preedit, PreeditOp::CommitRaw)?;
+        if !state.slot_preedit.raw.is_empty() || !state.preedit.raw.is_empty() {
+            Self::apply_preedit_edit(slots, state, PreeditOp::CommitRaw)?;
             let is_suggest = state.phase == SessionPhase::Composing;
             Self::resegment_and_convert(slots, state, is_suggest)?;
         }
@@ -939,6 +959,7 @@ impl Kernel {
                 text: rem,
                 cursor_char: rem_chars,
             };
+            state.slot_preedit = state.preedit.clone();
             state.locked_splits.clear();
             state.active_segment = 0;
             Self::resegment_and_convert(slots, state, false)?;
@@ -1262,6 +1283,7 @@ mod tests {
             segmenter: Arc::new(MockSegmenter),
             converter: Arc::new(MockConverter),
             layout: Arc::new(MockLayout),
+            middlewares: MiddlewarePipeline::default(),
         }
     }
 
@@ -1464,6 +1486,7 @@ mod tests {
             segmenter: Arc::new(MockSegmenter),
             converter: Arc::new(LiveMockConverter),
             layout: Arc::new(MockLayout),
+            middlewares: MiddlewarePipeline::default(),
         };
         let mut s = SessionState::new(9);
 
@@ -1556,5 +1579,123 @@ mod tests {
         let p1 = r1.client_preedit.unwrap();
         assert!(!p1.spans[0].highlight && p1.spans[1].highlight);
         assert_eq!(p1.cursor_byte, p1.spans[0].text.len());
+    }
+
+    #[test]
+    fn middleware_chain_executes_in_stack_order() {
+        use crate::slots::MiddlewarePlugin;
+
+        struct AddCandMw(&'static str);
+        impl MiddlewarePlugin for AddCandMw {
+            fn id(&self) -> &str {
+                self.0
+            }
+            fn on_converter(
+                &self,
+                mut out: ConvertOutput,
+                _req: &ConvertRequest,
+                _state: &StateSnapshot,
+            ) -> Result<ConvertOutput> {
+                if let Some(first) = out.segment_candidates.first_mut() {
+                    first.push(Candidate {
+                        text: format!("extra-{}", self.0),
+                        reading: "a".into(),
+                        comment: None,
+                        meaning: None,
+                        source: self.0.into(),
+                        score: 0.5,
+                        id: None,
+                    });
+                }
+                Ok(out)
+            }
+        }
+
+        struct AuxSuffixMw(&'static str);
+        impl MiddlewarePlugin for AuxSuffixMw {
+            fn id(&self) -> &str {
+                self.0
+            }
+            fn on_layout(
+                &self,
+                mut render: RenderSnapshot,
+                _state: &StateSnapshot,
+            ) -> Result<RenderSnapshot> {
+                let cur = render.aux_up.unwrap_or_default();
+                render.aux_up = Some(format!("{cur}[{}]", self.0));
+                Ok(render)
+            }
+        }
+
+        let mut slots = make_slots();
+        slots.middlewares.converter = vec![Arc::new(AddCandMw("mw1")), Arc::new(AddCandMw("mw2"))];
+        slots.middlewares.layout = vec![Arc::new(AuxSuffixMw("a")), Arc::new(AuxSuffixMw("b"))];
+
+        let mut s = SessionState::new(11);
+        let r = Kernel::apply_intents(
+            &slots,
+            &mut s,
+            &[Intent::InputChar { text: "a".into() }, Intent::StartConvert],
+        )
+        .unwrap();
+        let cands = r.candidates.unwrap().items;
+        let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["a", "extra-mw1", "extra-mw2"]);
+        assert_eq!(r.aux_up.as_deref(), Some("[a][b]"));
+    }
+
+    #[test]
+    fn preedit_middleware_does_not_desync_stateful_preedit_slot() {
+        use crate::slots::MiddlewarePlugin;
+
+        // Stateful preedit expecting untouched previous output ("at" + "o" -> "あと").
+        struct StickyPreedit;
+        impl PreeditSlot for StickyPreedit {
+            fn id(&self) -> &str {
+                "sticky"
+            }
+            fn apply_edit(&self, state: &PreeditBuffer, op: PreeditOp) -> Result<PreeditBuffer> {
+                let PreeditOp::InsertChar(ch) = op else {
+                    return Ok(state.clone());
+                };
+                let next_text = match (state.text.as_str(), ch.as_str()) {
+                    ("", "a") => "あ".into(),
+                    ("あ", "t") => "at".into(),
+                    ("at", "o") => "あと".into(),
+                    _ => format!("{}{}", state.text, ch),
+                };
+                Ok(PreeditBuffer {
+                    raw: String::new(),
+                    cursor_char: next_text.chars().count(),
+                    text: next_text,
+                })
+            }
+        }
+
+        struct CapMw;
+        impl MiddlewarePlugin for CapMw {
+            fn id(&self) -> &str {
+                "cap"
+            }
+            fn on_preedit(&self, mut buf: PreeditBuffer, _state: &StateSnapshot) -> Result<PreeditBuffer> {
+                if buf.text == "at" {
+                    buf.text = "At".into();
+                }
+                Ok(buf)
+            }
+        }
+
+        let mut slots = make_slots();
+        slots.preedit = Arc::new(StickyPreedit);
+        slots.middlewares.preedit = vec![Arc::new(CapMw)];
+
+        let mut s = SessionState::new(12);
+        Kernel::apply_intents(&slots, &mut s, &[Intent::InputChar { text: "a".into() }]).unwrap();
+        Kernel::apply_intents(&slots, &mut s, &[Intent::InputChar { text: "t".into() }]).unwrap();
+        assert_eq!(s.preedit.text, "At");
+
+        // Next 'o' must still feed "at" (not "At") to StickyPreedit -> yields "あと"!
+        Kernel::apply_intents(&slots, &mut s, &[Intent::InputChar { text: "o".into() }]).unwrap();
+        assert_eq!(s.preedit.text, "あと");
     }
 }

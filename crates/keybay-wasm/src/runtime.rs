@@ -249,6 +249,8 @@ impl WasmEngine {
             name: manifest.name,
             version: manifest.version,
             provides,
+            hooks: Vec::new(),
+            default_priority: keybay_kernel::DEFAULT_MIDDLEWARE_PRIORITY,
             module_slug: None,
             config_schema: schema,
         };

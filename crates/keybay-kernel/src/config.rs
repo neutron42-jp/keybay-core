@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::slots::MiddlewareHook;
 use crate::state::InputMode;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,10 +170,91 @@ impl Default for RuntimeConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiddlewaresConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_key: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keymap: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preedit: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segmenter: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub convert_request: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub converter: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layout: Vec<String>,
+}
+
+impl MiddlewaresConfig {
+    pub fn list_for(&self, hook: MiddlewareHook) -> &[String] {
+        match hook {
+            MiddlewareHook::RawKey => &self.raw_key,
+            MiddlewareHook::Keymap => &self.keymap,
+            MiddlewareHook::Preedit => &self.preedit,
+            MiddlewareHook::Segmenter => &self.segmenter,
+            MiddlewareHook::ConvertRequest => &self.convert_request,
+            MiddlewareHook::Converter => &self.converter,
+            MiddlewareHook::Layout => &self.layout,
+        }
+    }
+
+    pub fn list_for_mut(&mut self, hook: MiddlewareHook) -> &mut Vec<String> {
+        match hook {
+            MiddlewareHook::RawKey => &mut self.raw_key,
+            MiddlewareHook::Keymap => &mut self.keymap,
+            MiddlewareHook::Preedit => &mut self.preedit,
+            MiddlewareHook::Segmenter => &mut self.segmenter,
+            MiddlewareHook::ConvertRequest => &mut self.convert_request,
+            MiddlewareHook::Converter => &mut self.converter,
+            MiddlewareHook::Layout => &mut self.layout,
+        }
+    }
+
+    /// Inserts `plugin_id` into `hook` sorted by `default_priority` (tie-break by id)
+    /// without reordering existing entries relative to each other.
+    pub fn insert_with_priority(
+        &mut self,
+        hook: MiddlewareHook,
+        plugin_id: &str,
+        priority_of: impl Fn(&str) -> i32,
+    ) {
+        let list = self.list_for_mut(hook);
+        if list.iter().any(|id| id == plugin_id) {
+            return;
+        }
+        let target_prio = priority_of(plugin_id);
+        let pos = list
+            .iter()
+            .position(|existing| {
+                let p = priority_of(existing);
+                p > target_prio || (p == target_prio && existing.as_str() > plugin_id)
+            })
+            .unwrap_or(list.len());
+        list.insert(pos, plugin_id.to_string());
+    }
+
+    pub fn all_unique_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for hook in MiddlewareHook::ALL {
+            for id in self.list_for(hook) {
+                if !out.contains(id) {
+                    out.push(id.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KeybayConfig {
     #[serde(default)]
     pub slots: SlotsConfig,
+    #[serde(default)]
+    pub middlewares: MiddlewaresConfig,
     #[serde(default)]
     pub runtime: RuntimeConfig,
     #[serde(default)]

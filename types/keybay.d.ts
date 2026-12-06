@@ -1,5 +1,14 @@
 export type SlotKind = 'keymap' | 'preedit' | 'segmenter' | 'converter' | 'layout';
 
+export type MiddlewareHook =
+  | 'raw_key'
+  | 'keymap'
+  | 'preedit'
+  | 'segmenter'
+  | 'convert_request'
+  | 'converter'
+  | 'layout';
+
 export interface Modifiers {
   shift: boolean;
   ctrl: boolean;
@@ -208,6 +217,8 @@ export interface PluginManifest {
   name: string;
   version: string;
   provides: SlotKind[];
+  hooks?: MiddlewareHook[];
+  defaultPriority?: number;
   configSchema: ConfigSchema;
 }
 
@@ -257,4 +268,38 @@ export interface ConverterPlugin {
 
 export interface LayoutPlugin {
   render(state: StateSnapshot): RenderSnapshot;
+}
+
+export interface ConvertOutput {
+  segment_candidates: Candidate[][];
+  async_pending?: boolean;
+  candidate_paging?: CandidatePagingInfo | null;
+  preedit_spans?: StyledSpan[] | null;
+  preedit_cursor_byte?: number | null;
+  live_commit_text?: string | null;
+  reading_preview?: ReadingPreview | null;
+  typed_keys?: string | null;
+  prompt_hint?: string | null;
+  candidate_meaning?: string | null;
+  page_size?: number | null;
+}
+
+export interface ConvertRequest {
+  segments: Segment[];
+  active_segment: number;
+  surrounding_text?: string | null;
+  surrounding_cursor: number;
+  epoch: number;
+  is_suggest: boolean;
+  mode?: InputMode;
+}
+
+export interface MiddlewarePlugin {
+  onRawKey?(key: RawKeyEvent, state: StateSnapshot): RawKeyEvent;
+  onKeymap?(action: KeymapAction, state: StateSnapshot): KeymapAction;
+  onPreedit?(buf: PreeditBuffer, state: StateSnapshot): PreeditBuffer;
+  onSegmenter?(segments: Segment[], state: StateSnapshot): Segment[];
+  onConvertRequest?(req: ConvertRequest, state: StateSnapshot): ConvertRequest;
+  onConverter?(out: ConvertOutput, req: ConvertRequest, state: StateSnapshot): ConvertOutput;
+  onLayout?(render: RenderSnapshot, state: StateSnapshot): RenderSnapshot;
 }

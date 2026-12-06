@@ -169,6 +169,8 @@ pub struct SessionState {
     pub base_preedit_spans: Option<Vec<StyledSpan>>,
     #[serde(skip)]
     pub base_preedit_cursor_byte: Option<usize>,
+    #[serde(skip)]
+    pub slot_preedit: PreeditBuffer,
 }
 
 impl SessionState {
@@ -205,12 +207,14 @@ impl SessionState {
             suggest_cache_key: None,
             base_preedit_spans: None,
             base_preedit_cursor_byte: None,
+            slot_preedit: PreeditBuffer::default(),
         }
     }
 
     pub fn clear_composition(&mut self) {
         self.phase = SessionPhase::Idle;
         self.preedit = PreeditBuffer::default();
+        self.slot_preedit = PreeditBuffer::default();
         self.preedit_spans = None;
         self.preedit_cursor_byte = None;
         self.segments.clear();

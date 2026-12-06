@@ -397,3 +397,78 @@ fn initial_ime_state_direct_and_ime_on() {
 
     let _ = std::fs::remove_dir_all(&temp);
 }
+
+#[test]
+fn middleware_plugins_stack_and_transform_end_to_end() {
+    let temp = std::env::temp_dir().join(format!("keybay-mw-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(temp.join("plugins")).unwrap();
+
+    // Drop a custom JS middleware plugin overriding preedit (".." -> "…") and layout aux tag.
+    std::fs::write(
+        temp.join("plugins/mw_dots.ts"),
+        r#"
+export const manifest = {
+  id: 'custom.mw-dots',
+  name: 'Ellipsis Dot Rewrite',
+  version: '0.1.0',
+  provides: [],
+  hooks: ['preedit', 'layout'],
+  defaultPriority: 400,
+  configSchema: { plugin_id: 'custom.mw-dots', display_name: 'Dots', fields: [] },
+};
+export function apply() {
+  return {
+    onPreedit(buf) {
+      if (buf.text.endsWith('。。')) {
+        return { ...buf, text: buf.text.slice(0, -2) + '…', cursor_char: buf.cursor_char - 1 };
+      }
+      return buf;
+    },
+    onLayout(render) {
+      return { ...render, aux_up: (render.aux_up || '') + '[MW]' };
+    },
+  };
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        temp.join("config.toml"),
+        r#"
+[middlewares]
+preedit = ["custom.mw-dots"]
+converter = ["builtin.mw-emoji-candidates", "builtin.mw-cand-dedup"]
+layout = ["custom.mw-dots"]
+"#,
+    )
+    .unwrap();
+
+    let engine = KeybayEngine::new(temp.clone(), None).unwrap();
+    let cat = engine.catalog();
+    assert!(cat.plugins.iter().any(|p| p.id == "builtin.mw-emoji-candidates"));
+    assert!(cat.plugins.iter().any(|p| p.id == "custom.mw-dots"));
+    assert_eq!(
+        cat.active_middlewares.converter,
+        vec!["builtin.mw-emoji-candidates", "builtin.mw-cand-dedup"]
+    );
+
+    engine.create_session(1);
+    // "neko" + "Space" triggers emoji middleware appending 🐱 / 🐈!
+    for ch in ["n", "e", "k", "o"] {
+        engine.handle_key(1, &key_char(ch, 10)).unwrap();
+    }
+    let space = engine.handle_key(1, &key_sym(0x0020, false, 20)).unwrap();
+    let cand_texts: Vec<String> = space
+        .candidates
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|c| c.text)
+        .collect();
+    assert!(cand_texts.iter().any(|t| t == "🐱"), "got {cand_texts:?}");
+    assert!(space.aux_up.as_deref().is_some_and(|s| s.ends_with("[MW]")));
+
+    let _ = std::fs::remove_dir_all(&temp);
+}

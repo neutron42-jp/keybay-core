@@ -1,8 +1,54 @@
+use std::sync::Arc;
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::config::ConfigSchema;
 use crate::state::{CandidatePagingInfo, InputMode, Intent, ReadingPreview, SessionState, StateSnapshot};
+
+/// Middleware interception points around and between the 5 single-active slots.
+/// Each hook preserves identical input and output shapes (`T -> T`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MiddlewareHook {
+    RawKey,
+    Keymap,
+    Preedit,
+    Segmenter,
+    ConvertRequest,
+    Converter,
+    Layout,
+}
+
+impl MiddlewareHook {
+    pub const ALL: [MiddlewareHook; 7] = [
+        MiddlewareHook::RawKey,
+        MiddlewareHook::Keymap,
+        MiddlewareHook::Preedit,
+        MiddlewareHook::Segmenter,
+        MiddlewareHook::ConvertRequest,
+        MiddlewareHook::Converter,
+        MiddlewareHook::Layout,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MiddlewareHook::RawKey => "raw_key",
+            MiddlewareHook::Keymap => "keymap",
+            MiddlewareHook::Preedit => "preedit",
+            MiddlewareHook::Segmenter => "segmenter",
+            MiddlewareHook::ConvertRequest => "convert_request",
+            MiddlewareHook::Converter => "converter",
+            MiddlewareHook::Layout => "layout",
+        }
+    }
+}
+
+pub const DEFAULT_MIDDLEWARE_PRIORITY: i32 = 500;
+
+fn default_middleware_priority() -> i32 {
+    DEFAULT_MIDDLEWARE_PRIORITY
+}
 
 /// The 5 strictly single-active capability slots of Keybay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -212,7 +258,12 @@ pub struct PluginMetadata {
     pub id: String,
     pub name: String,
     pub version: String,
+    #[serde(default)]
     pub provides: Vec<SlotKind>,
+    #[serde(default)]
+    pub hooks: Vec<MiddlewareHook>,
+    #[serde(default = "default_middleware_priority")]
+    pub default_priority: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module_slug: Option<String>,
     pub config_schema: ConfigSchema,
@@ -280,4 +331,126 @@ pub trait ConverterSlot: Send + Sync {
 pub trait LayoutSlot: Send + Sync {
     fn id(&self) -> &str;
     fn render(&self, state: &StateSnapshot) -> Result<RenderSnapshot>;
+}
+
+/// Composable middleware plugin intercepting values between slots (`T -> T`).
+pub trait MiddlewarePlugin: Send + Sync {
+    fn id(&self) -> &str;
+
+    fn on_raw_key(&self, key: RawKeyEvent, _state: &StateSnapshot) -> Result<RawKeyEvent> {
+        Ok(key)
+    }
+
+    fn on_keymap(&self, action: KeymapAction, _state: &StateSnapshot) -> Result<KeymapAction> {
+        Ok(action)
+    }
+
+    fn on_preedit(&self, buf: PreeditBuffer, _state: &StateSnapshot) -> Result<PreeditBuffer> {
+        Ok(buf)
+    }
+
+    fn on_segmenter(&self, segments: Vec<Segment>, _state: &StateSnapshot) -> Result<Vec<Segment>> {
+        Ok(segments)
+    }
+
+    fn on_convert_request(
+        &self,
+        req: ConvertRequest,
+        _state: &StateSnapshot,
+    ) -> Result<ConvertRequest> {
+        Ok(req)
+    }
+
+    fn on_converter(
+        &self,
+        out: ConvertOutput,
+        _req: &ConvertRequest,
+        _state: &StateSnapshot,
+    ) -> Result<ConvertOutput> {
+        Ok(out)
+    }
+
+    fn on_layout(&self, render: RenderSnapshot, _state: &StateSnapshot) -> Result<RenderSnapshot> {
+        Ok(render)
+    }
+}
+
+/// Ordered per-hook middleware stacks executed in list order (`config.toml` stack).
+#[derive(Clone, Default)]
+pub struct MiddlewarePipeline {
+    pub raw_key: Vec<Arc<dyn MiddlewarePlugin>>,
+    pub keymap: Vec<Arc<dyn MiddlewarePlugin>>,
+    pub preedit: Vec<Arc<dyn MiddlewarePlugin>>,
+    pub segmenter: Vec<Arc<dyn MiddlewarePlugin>>,
+    pub convert_request: Vec<Arc<dyn MiddlewarePlugin>>,
+    pub converter: Vec<Arc<dyn MiddlewarePlugin>>,
+    pub layout: Vec<Arc<dyn MiddlewarePlugin>>,
+}
+
+impl MiddlewarePipeline {
+    pub fn run_raw_key(&self, mut key: RawKeyEvent, state: &StateSnapshot) -> Result<RawKeyEvent> {
+        for mw in &self.raw_key {
+            key = mw.on_raw_key(key, state)?;
+        }
+        Ok(key)
+    }
+
+    pub fn run_keymap(&self, mut action: KeymapAction, state: &StateSnapshot) -> Result<KeymapAction> {
+        for mw in &self.keymap {
+            action = mw.on_keymap(action, state)?;
+        }
+        Ok(action)
+    }
+
+    pub fn run_preedit(&self, mut buf: PreeditBuffer, state: &StateSnapshot) -> Result<PreeditBuffer> {
+        for mw in &self.preedit {
+            buf = mw.on_preedit(buf, state)?;
+        }
+        Ok(buf)
+    }
+
+    pub fn run_segmenter(
+        &self,
+        mut segments: Vec<Segment>,
+        state: &StateSnapshot,
+    ) -> Result<Vec<Segment>> {
+        for mw in &self.segmenter {
+            segments = mw.on_segmenter(segments, state)?;
+        }
+        Ok(segments)
+    }
+
+    pub fn run_convert_request(
+        &self,
+        mut req: ConvertRequest,
+        state: &StateSnapshot,
+    ) -> Result<ConvertRequest> {
+        for mw in &self.convert_request {
+            req = mw.on_convert_request(req, state)?;
+        }
+        Ok(req)
+    }
+
+    pub fn run_converter(
+        &self,
+        mut out: ConvertOutput,
+        req: &ConvertRequest,
+        state: &StateSnapshot,
+    ) -> Result<ConvertOutput> {
+        for mw in &self.converter {
+            out = mw.on_converter(out, req, state)?;
+        }
+        Ok(out)
+    }
+
+    pub fn run_layout(
+        &self,
+        mut render: RenderSnapshot,
+        state: &StateSnapshot,
+    ) -> Result<RenderSnapshot> {
+        for mw in &self.layout {
+            render = mw.on_layout(render, state)?;
+        }
+        Ok(render)
+    }
 }

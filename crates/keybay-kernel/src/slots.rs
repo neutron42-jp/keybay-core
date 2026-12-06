@@ -213,6 +213,8 @@ pub struct PluginMetadata {
     pub name: String,
     pub version: String,
     pub provides: Vec<SlotKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_slug: Option<String>,
     pub config_schema: ConfigSchema,
 }
 

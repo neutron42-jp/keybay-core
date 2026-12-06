@@ -21,13 +21,15 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 
-SLOTS: list[tuple[str, str, str, str, str]] = [
-    ("keymap", "Keymap", "Keymap", "Physical keybindings, IME On/Off, SandS, and shortcuts", "input-keyboard-symbolic"),
-    ("preedit", "Preedit", "Preedit", "Romaji / kana preedit buffer handling", "document-edit-symbolic"),
-    ("segmenter", "Segmenter", "Segmenter", "Phrase and clause segmentation", "edit-cut-symbolic"),
-    ("converter", "Converter", "Converter", "Conversion backend, candidates, neural/AI ranking, and learning", "system-search-symbolic"),
-    ("layout", "Layout", "Layout", "Candidate list orientation, page labels, and cursor Aux display", "view-list-symbolic"),
+SLOTS: list[tuple[str, str, str, str]] = [
+    ("keymap", "Keymap", "Keymap", "input-keyboard-symbolic"),
+    ("preedit", "Preedit", "Preedit", "document-edit-symbolic"),
+    ("segmenter", "Segmenter", "Segmenter", "edit-cut-symbolic"),
+    ("converter", "Converter", "Converter", "system-search-symbolic"),
+    ("layout", "Layout", "Layout", "view-list-symbolic"),
 ]
+
+SLOT_BY_KEY: dict[str, tuple[str, str, str, str]] = {s[0]: s for s in SLOTS}
 
 DEFAULT_SLOTS: dict[str, str] = {
     "keymap": "builtin.keymap-default",
@@ -37,6 +39,71 @@ DEFAULT_SLOTS: dict[str, str] = {
     "layout": "builtin.layout-dynamic",
 }
 
+CATEGORY_LABELS: dict[str, tuple[str, str]] = {
+    "Input Method": ("Input", "input-keyboard-symbolic"),
+    "EN/JP Auto-Detection": ("EN/JP", "preferences-desktop-locale-symbolic"),
+    "Conversion & AI": ("AI / Conversion", "system-search-symbolic"),
+    "Punctuation & Spaces": ("Punctuation", "format-text-direction-ltr-symbolic"),
+    "Key Behavior": ("Keys", "input-keyboard-symbolic"),
+    "Display & Learning": ("Display", "view-list-symbolic"),
+    "Candidate Selection": ("Candidates", "view-list-symbolic"),
+    "Conversion": ("Conversion", "system-search-symbolic"),
+    "Typing & Romaji": ("Romaji", "document-edit-symbolic"),
+    "Character Form": ("Width", "font-x-generic-symbolic"),
+    "Suggest": ("Suggest", "edit-find-symbolic"),
+    "Dictionary": ("Dictionary", "accessories-dictionary-symbolic"),
+    "Privacy & Learning": ("Privacy & Learning", "security-high-symbolic"),
+    "Learning": ("Learning", "document-open-recent-symbolic"),
+    "Model": ("Model", "system-run-symbolic"),
+    "Profile": ("Profile", "avatar-default-symbolic"),
+    "Advanced & Request": ("Advanced", "emblem-system-symbolic"),
+}
+
+FALLBACK_MODULE_CATEGORIES = {
+    "Privacy & Learning",
+    "History & Learning",
+    "Learning",
+    "Model",
+    "Profile",
+    "Server",
+}
+
+FALLBACK_MODULE_KEYS = {
+    "use_input_history",
+    "history_learning_level",
+    "incognito_mode",
+    "presentation_mode",
+    "LearningEnabled",
+    "ContextualLearning",
+    "RomajiTable",
+    "SnippetMark",
+}
+
+UI_CSS = b"""
+.keybay-slot-on {
+  border-radius: 6px;
+  padding: 3px 6px;
+  font-size: 0.78em;
+  font-weight: 600;
+  background-color: alpha(@accent_bg_color, 0.14);
+  border: 1px solid alpha(@accent_bg_color, 0.28);
+}
+.keybay-slot-off {
+  border-radius: 6px;
+  padding: 3px 6px;
+  font-size: 0.78em;
+  opacity: 0.24;
+}
+.keybay-tab-bar {
+  padding: 4px 12px 8px 12px;
+}
+.keybay-square-btn {
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+}
+"""
+
 
 def get_config_dir() -> Path:
     xdg = os.environ.get("XDG_CONFIG_HOME")
@@ -45,17 +112,21 @@ def get_config_dir() -> Path:
 
 
 def get_control_socket_path() -> Path:
-    uid = os.getuid()
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
-    base = Path(runtime_dir) if runtime_dir else Path("/tmp")
-    return base / f"keybay.{uid}.sock"
+    if runtime_dir:
+        return Path(runtime_dir) / "keybay.sock"
+    return Path(f"/tmp/keybay-{os.getuid()}.sock")
 
 
-def query_control_socket(cmd: str, payload: dict[str, Any] | None = None, timeout_sec: float = 1.5) -> dict[str, Any] | None:
+def query_control_socket(
+    cmd: str,
+    payload: dict[str, Any] | None = None,
+    timeout_sec: float = 1.5,
+) -> dict[str, Any] | None:
     sock_path = get_control_socket_path()
     if not sock_path.exists():
         return None
-    req = {"cmd": cmd}
+    req: dict[str, Any] = {"cmd": cmd}
     if payload:
         req.update(payload)
     try:
@@ -69,92 +140,92 @@ def query_control_socket(cmd: str, payload: dict[str, Any] | None = None, timeou
                 if not data:
                     break
                 chunks.append(data)
-                if b"\n" in data:
-                    break
-            raw = b"".join(chunks).decode("utf-8").splitlines()[0]
-            resp = json.loads(raw)
-            if resp.get("status") == "ok":
-                return resp.get("data")
-            if resp.get("status") == "err":
-                raise RuntimeError(resp.get("message") or "IPC error")
+        line = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if not line:
+            return None
+        resp = json.loads(line)
+        if resp.get("ok"):
+            return resp.get("data")
     except OSError:
+        return None
+    except json.JSONDecodeError:
         return None
     return None
 
 
 def find_keybayctl() -> str:
-    local = Path.home() / ".local/bin/keybayctl"
-    if local.is_file():
-        return str(local)
-    which = shutil.which("keybayctl")
-    if which:
-        return which
-    repo_rel = Path(__file__).resolve().parent.parent / "target/release/keybayctl"
-    if repo_rel.is_file():
-        return str(repo_rel)
-    return "keybayctl"
+    env_bin = os.environ.get("KEYBAYCTL")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for candidate in (
+        shutil.which("keybayctl"),
+        str(Path.home() / ".local/bin/keybayctl"),
+        "/usr/local/bin/keybayctl",
+        "/usr/bin/keybayctl",
+    ):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    raise FileNotFoundError("keybayctl executable not found")
 
 
 def fetch_catalog(config_dir: Path) -> tuple[dict[str, Any], bool]:
-    try:
-        live = query_control_socket("catalog")
-        if live is not None:
-            return live, True
-    except Exception:
-        pass
+    live = query_control_socket("catalog")
+    if live is not None:
+        return live, True
+
     ctl = find_keybayctl()
-    out = subprocess.check_output(
-        [ctl, "--config-dir", str(config_dir), "catalog"],
+    proc = subprocess.run(
+        [ctl, "--config-dir", str(config_dir), "--socket", "/tmp/keybay-offline.sock", "catalog"],
+        check=True,
         text=True,
-        stderr=subprocess.PIPE,
+        capture_output=True,
     )
-    return json.loads(out), False
+    return json.loads(proc.stdout), False
 
 
 def fetch_modules(config_dir: Path) -> list[dict[str, Any]]:
-    try:
-        live = query_control_socket("list_modules")
-        if isinstance(live, list):
-            return live
-    except Exception:
-        pass
+    live = query_control_socket("list_modules")
+    if isinstance(live, list):
+        return live
+
     ctl = find_keybayctl()
-    out = subprocess.check_output(
-        [ctl, "--config-dir", str(config_dir), "modules"],
+    proc = subprocess.run(
+        [ctl, "--config-dir", str(config_dir), "--socket", "/tmp/keybay-offline.sock", "modules"],
+        check=True,
         text=True,
-        stderr=subprocess.PIPE,
+        capture_output=True,
     )
-    data = json.loads(out)
+    data = json.loads(proc.stdout)
     return data if isinstance(data, list) else []
 
 
 def run_import_module(config_dir: Path, source: str) -> dict[str, Any]:
     live = query_control_socket("import_module", {"source": source}, timeout_sec=180.0)
-    if live is not None:
+    if isinstance(live, dict):
         return live
     ctl = find_keybayctl()
     proc = subprocess.run(
-        [ctl, "--config-dir", str(config_dir), "import", source],
+        [ctl, "--config-dir", str(config_dir), "--socket", "/tmp/keybay-offline.sock", "import", source],
         text=True,
         capture_output=True,
     )
     if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout).strip() or "import failed")
+        raise RuntimeError((proc.stderr or proc.stdout).strip() or f"import failed ({proc.returncode})")
     return json.loads(proc.stdout)
 
 
 def run_remove_module(config_dir: Path, name: str) -> None:
-    live = query_control_socket("remove_module", {"name": name}, timeout_sec=10.0)
+    live = query_control_socket("remove_module", {"name": name}, timeout_sec=15.0)
     if live is not None:
         return
     ctl = find_keybayctl()
     proc = subprocess.run(
-        [ctl, "--config-dir", str(config_dir), "remove", name],
+        [ctl, "--config-dir", str(config_dir), "--socket", "/tmp/keybay-offline.sock", "remove", name],
         text=True,
         capture_output=True,
     )
     if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout).strip() or "remove failed")
+        raise RuntimeError((proc.stderr or proc.stdout).strip() or f"remove failed ({proc.returncode})")
 
 
 def run_custom_action(
@@ -274,7 +345,18 @@ def format_gdk_key_combo(keyval: int, state: Gdk.ModifierType) -> str | None:
     name = Gdk.keyval_name(keyval)
     if not name:
         return None
-    if name in ("Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Super_L", "Super_R", "Meta_L", "Meta_R"):
+    if name in (
+        "Shift_L",
+        "Shift_R",
+        "Control_L",
+        "Control_R",
+        "Alt_L",
+        "Alt_R",
+        "Super_L",
+        "Super_R",
+        "Meta_L",
+        "Meta_R",
+    ):
         return None
 
     alias = {
@@ -303,10 +385,127 @@ def format_gdk_key_combo(keyval: int, state: Gdk.ModifierType) -> str | None:
     return "+".join([*mods, alias])
 
 
+def split_field_category(field: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
+    desc = field.get("description") or ""
+    if desc.startswith("[") and "]" in desc:
+        end = desc.index("]")
+        cat = desc[1:end].strip()
+        rest = desc[end + 1 :].lstrip()
+        cloned = dict(field)
+        cloned["description"] = rest
+        return (cat or None), cloned
+    return None, field
+
+
+def is_module_scoped_field(field: dict[str, Any]) -> bool:
+    scope = field.get("scope")
+    if scope == "module":
+        return True
+    if scope == "slot":
+        return False
+    cat, _ = split_field_category(field)
+    if cat in FALLBACK_MODULE_CATEGORIES:
+        return True
+    return field.get("key") in FALLBACK_MODULE_KEYS
+
+
+def is_module_scoped_action(act: dict[str, Any]) -> bool:
+    scope = act.get("scope")
+    if scope == "slot":
+        return False
+    return True
+
+
+def plugin_belongs_to_module(meta: dict[str, Any], slug: str) -> bool:
+    mslug = meta.get("module_slug")
+    if mslug:
+        return mslug == slug
+    pid = meta.get("id", "")
+    return pid == slug or pid.startswith(f"{slug}.")
+
+
+def module_slug_for_plugin(meta: dict[str, Any], modules: list[dict[str, Any]]) -> str | None:
+    mslug = meta.get("module_slug")
+    if mslug:
+        return mslug
+    pid = meta.get("id", "")
+    for m in modules:
+        s = m.get("slug", "")
+        if s and (pid == s or pid.startswith(f"{s}.")):
+            return s
+    return None
+
+
+def make_slot_badge(label_text: str, icon_name: str, active: bool) -> Gtk.Widget:
+    box = Gtk.Box(
+        orientation=Gtk.Orientation.HORIZONTAL,
+        spacing=4,
+        halign=Gtk.Align.FILL,
+        hexpand=True,
+    )
+    box.add_css_class("keybay-slot-on" if active else "keybay-slot-off")
+    box.set_valign(Gtk.Align.CENTER)
+    inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, halign=Gtk.Align.CENTER, hexpand=True)
+    inner.append(Gtk.Image(icon_name=icon_name, pixel_size=12))
+    inner.append(Gtk.Label(label=label_text))
+    box.append(inner)
+    return box
+
+
+def make_icon_button(icon_name: str, label: str = "", tooltip: str = "") -> Gtk.Button:
+    btn = Gtk.Button()
+    btn.set_valign(Gtk.Align.CENTER)
+    if tooltip:
+        btn.set_tooltip_text(tooltip)
+    if label:
+        inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        inner.append(Gtk.Image(icon_name=icon_name, pixel_size=16))
+        inner.append(Gtk.Label(label=label))
+        btn.set_child(inner)
+    else:
+        btn.set_icon_name(icon_name)
+    return btn
+
+
+def icon_for_field(field: dict[str, Any], cat: str | None = None) -> str:
+    if cat and cat in CATEGORY_LABELS:
+        return CATEGORY_LABELS[cat][1]
+    key = field.get("key", "")
+    if "zenzai" in key:
+        return "system-search-symbolic"
+    if "popup" in key or "aux" in key or "meaning" in key:
+        return "view-list-symbolic"
+    if "mode" in key or "sands" in key or "shift" in key:
+        return "input-keyboard-symbolic"
+    kind = (field.get("spec") or {}).get("kind")
+    return {
+        "keybind": "input-keyboard-symbolic",
+        "file_path": "folder-open-symbolic",
+        "select": "view-list-symbolic",
+        "int_range": "preferences-other-symbolic",
+        "float_range": "preferences-other-symbolic",
+        "toggle": "preferences-other-symbolic",
+    }.get(kind, "document-edit-symbolic")
+
+
+def icon_for_action(act_id: str) -> str:
+    if "clear" in act_id or "reset" in act_id:
+        return "edit-clear-symbolic"
+    if "sync" in act_id or "reload" in act_id or "check" in act_id:
+        return "view-refresh-symbolic"
+    if "dict" in act_id or "word" in act_id:
+        return "accessories-dictionary-symbolic"
+    if "dir" in act_id or "folder" in act_id:
+        return "folder-open-symbolic"
+    if "about" in act_id:
+        return "help-about-symbolic"
+    return "emblem-system-symbolic"
+
+
 class KeyCaptureDialog(Adw.Window):
     def __init__(self, parent: Gtk.Window, field_label: str, existing: str, on_apply: Any) -> None:
-        super().__init__(transient_for=parent, modal=True, title="Capture Keybinding")
-        self.set_default_size(380, 200)
+        super().__init__(transient_for=parent, modal=True, title=field_label)
+        self.set_default_size(340, 180)
         self._existing = existing.strip()
         self._on_apply = on_apply
         self._captured: str = ""
@@ -325,11 +524,12 @@ class KeyCaptureDialog(Adw.Window):
         toolbar.set_content(box)
         self.set_content(toolbar)
 
-        title_lbl = Gtk.Label(label=f'Press a key combination for "{field_label}"')
-        title_lbl.set_wrap(True)
-        box.append(title_lbl)
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.CENTER)
+        top_row.append(Gtk.Image(icon_name="input-keyboard-symbolic", pixel_size=20))
+        top_row.append(Gtk.Label(label=field_label))
+        box.append(top_row)
 
-        self._preview = Gtk.Label(label="(Waiting… single Shift tap is also detected)")
+        self._preview = Gtk.Label(label="Waiting…")
         self._preview.add_css_class("title-2")
         box.append(self._preview)
 
@@ -394,129 +594,58 @@ class KeyCaptureDialog(Adw.Window):
         self.close()
 
 
-class KeybaySettingsWindow(Adw.ApplicationWindow):
-    def __init__(self, app: Adw.Application, config_dir: Path) -> None:
-        super().__init__(application=app, title="Keybay Settings")
-        self.set_default_size(860, 780)
+class ModuleManagerWindow(Adw.Window):
+    def __init__(self, owner: KeybaySettingsWindow, initial_module_slug: str | None = None) -> None:
+        super().__init__(transient_for=owner, modal=False, title="Modules")
+        self.set_default_size(680, 620)
+        self._owner = owner
 
-        self._config_dir = config_dir
-        self._config_path = config_dir / "config.toml"
-        self._save_timer_id: int | None = None
-        self._rebuilding = False
-
-        self._stack = Adw.ViewStack()
-        switcher = Adw.ViewSwitcher(
-            stack=self._stack,
-            policy=Adw.ViewSwitcherPolicy.WIDE,
-        )
-
-        header = Adw.HeaderBar()
-        header.set_title_widget(switcher)
-
-        hdr_reload_btn = Gtk.Button(
-            icon_name="view-refresh-symbolic",
-            tooltip_text="Reload (IPC Reload)",
-        )
-        hdr_reload_btn.connect("clicked", lambda *_: self.reload_all(trigger_ipc_reload=True))
-        header.pack_end(hdr_reload_btn)
-
-        toolbar = Adw.ToolbarView()
-        toolbar.add_top_bar(header)
-        toolbar.set_content(self._stack)
+        self._nav = Adw.NavigationView()
         self._toast_overlay = Adw.ToastOverlay()
-        self._toast_overlay.set_child(toolbar)
+        self._toast_overlay.set_child(self._nav)
         self.set_content(self._toast_overlay)
 
-        # Tab 0: Overview (status, active slot summary, runtime)
-        self._overview_page = Adw.PreferencesPage()
-        self._stack.add_titled_with_icon(
-            self._overview_page,
-            "overview",
-            "General",
-            "preferences-system-symbolic",
-        )
+        root_page = Adw.NavigationPage(title="Modules")
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(Adw.HeaderBar())
+        pref_page = Adw.PreferencesPage()
+        toolbar.set_content(pref_page)
+        root_page.set_child(toolbar)
+        self._nav.add(root_page)
 
-        self._status_group = Adw.PreferencesGroup(title="Connection Status")
-        self._status_row = Adw.ActionRow(title="Keybay Core Status", subtitle="Loading…")
-        reload_btn = Gtk.Button(label="Reload")
-        reload_btn.set_valign(Gtk.Align.CENTER)
-        reload_btn.connect("clicked", lambda *_: self.reload_all(trigger_ipc_reload=True))
-        self._status_row.add_suffix(reload_btn)
-
-        open_dir_btn = Gtk.Button(label="Config Folder")
-        open_dir_btn.set_valign(Gtk.Align.CENTER)
-        open_dir_btn.connect("clicked", self._on_open_config_dir)
-        self._status_row.add_suffix(open_dir_btn)
-        self._status_group.add(self._status_row)
-        self._overview_page.add(self._status_group)
-
-        self._summary_group = Adw.PreferencesGroup(
-            title="Active 5-Slot Pipeline",
-            description="Select each module tab at the top to swap plugins and edit their settings",
-        )
-        self._overview_page.add(self._summary_group)
-        self._summary_rows: list[Adw.ActionRow] = []
-
-        self._modules_group = Adw.PreferencesGroup(
-            title="Modules (Git Import)",
-            description="Import external modules from a Git URL (https://..., git@...) or a local Git/module folder",
-        )
-        self._overview_page.add(self._modules_group)
-        self._import_row = Adw.EntryRow(title="Git URL or Local Folder")
-        browse_btn = Gtk.Button(label="Browse…")
-        browse_btn.set_valign(Gtk.Align.CENTER)
-        browse_btn.connect("clicked", self._on_browse_module_folder)
+        # Add group
+        add_grp = Adw.PreferencesGroup(title="Add")
+        self._import_row = Adw.EntryRow(title="Git URL / Path")
+        browse_btn = make_icon_button("folder-open-symbolic", tooltip="Browse")
+        browse_btn.connect("clicked", self._on_browse)
         self._import_row.add_suffix(browse_btn)
 
-        self._import_btn = Gtk.Button(label="Import")
+        self._import_btn = make_icon_button("list-add-symbolic", "Add", "Add")
         self._import_btn.add_css_class("suggested-action")
-        self._import_btn.set_valign(Gtk.Align.CENTER)
         self._import_btn.connect("clicked", lambda *_: self._start_import(self._import_row.get_text()))
         self._import_row.add_suffix(self._import_btn)
-        self._modules_group.add(self._import_row)
+        add_grp.add(self._import_row)
 
-        self._import_status_row = Adw.ActionRow(
-            title="Module Import Status",
-            subtitle="Ready",
-        )
-        self._modules_group.add(self._import_status_row)
-        self._module_rows: list[Adw.ActionRow] = []
-        self._modules: list[dict[str, Any]] = []
+        self._busy_row = Adw.ActionRow(title="Importing…")
+        self._busy_row.add_prefix(Gtk.Spinner(spinning=True))
+        self._busy_row.set_visible(False)
+        add_grp.add(self._busy_row)
+        pref_page.add(add_grp)
 
-        self._runtime_group: Adw.PreferencesGroup | None = None
+        # Installed modules group
+        self._list_grp = Adw.PreferencesGroup(title="Installed")
+        pref_page.add(self._list_grp)
+        self._rows: list[Gtk.Widget] = []
 
-        # Tabs 1..5: One dedicated tab per module slot (selector + schema card)
-        self._slot_pages: dict[str, Adw.PreferencesPage] = {}
-        self._slot_selector_groups: dict[str, Adw.PreferencesGroup] = {}
-        self._slot_selector_rows: dict[str, Adw.ComboRow | None] = {}
-        self._slot_schema_groups: dict[str, list[Adw.PreferencesGroup]] = {}
+        self.refresh()
+        if initial_module_slug:
+            self.open_module_settings(initial_module_slug)
 
-        for slot_key, tab_label, _slot_title, slot_desc, icon_name in SLOTS:
-            page = Adw.PreferencesPage()
-            sel_grp = Adw.PreferencesGroup(
-                title="Active Module",
-                description=slot_desc,
-            )
-            page.add(sel_grp)
-            self._stack.add_titled_with_icon(page, slot_key, tab_label, icon_name)
-            self._slot_pages[slot_key] = page
-            self._slot_selector_groups[slot_key] = sel_grp
-            self._slot_selector_rows[slot_key] = None
-            self._slot_schema_groups[slot_key] = []
+    def _toast(self, msg: str) -> None:
+        self._toast_overlay.add_toast(Adw.Toast(title=msg))
 
-        self._catalog: dict[str, Any] = {}
-        self._config: dict[str, Any] = {}
-        self._live_connected = False
-
-        self.reload_all(trigger_ipc_reload=False)
-
-    def _on_open_config_dir(self, *_args: Any) -> None:
-        self._config_dir.mkdir(parents=True, exist_ok=True)
-        (self._config_dir / "plugins").mkdir(parents=True, exist_ok=True)
-        subprocess.Popen(["xdg-open", str(self._config_dir)])
-
-    def _on_browse_module_folder(self, *_args: Any) -> None:
-        dlg = Gtk.FileDialog(title="Select Local Git / Module Folder")
+    def _on_browse(self, *_args: Any) -> None:
+        dlg = Gtk.FileDialog(title="Module Folder")
 
         def done(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
             try:
@@ -531,37 +660,339 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
     def _start_import(self, source: str) -> None:
         src = source.strip()
         if not src:
-            self._import_status_row.set_subtitle("Enter a Git URL or select a local folder first")
+            self._toast("Missing path or URL")
             return
         self._import_btn.set_sensitive(False)
-        self._import_status_row.set_subtitle(f"Importing & building {src}…")
+        self._busy_row.set_subtitle(GLib.markup_escape_text(src))
+        self._busy_row.set_visible(True)
 
         def worker() -> None:
             try:
-                rec = run_import_module(self._config_dir, src)
-                GLib.idle_add(self._on_import_finished, rec.get("slug", src), None)
+                rec = run_import_module(self._owner._config_dir, src)
+                GLib.idle_add(self._on_import_done, rec.get("slug", src), None)
             except Exception as exc:
-                GLib.idle_add(self._on_import_finished, None, str(exc))
+                GLib.idle_add(self._on_import_done, None, str(exc))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_import_finished(self, slug: str | None, err: str | None) -> bool:
+    def _on_import_done(self, slug: str | None, err: str | None) -> bool:
         self._import_btn.set_sensitive(True)
+        self._busy_row.set_visible(False)
         if err:
-            self._import_status_row.set_subtitle(f"Import failed: {err}")
+            self._toast(f"Failed: {err}")
         else:
-            self._import_status_row.set_subtitle(f"Imported '{slug}' successfully")
+            self._toast(f"Added: {slug}")
             self._import_row.set_text("")
-            self.reload_all(trigger_ipc_reload=False)
+            self._owner.reload_all(trigger_ipc_reload=False)
+            self.refresh()
         return False
 
-    def _on_remove_module(self, slug: str) -> None:
-        try:
-            run_remove_module(self._config_dir, slug)
-            self._import_status_row.set_subtitle(f"Removed '{slug}'")
-            self.reload_all(trigger_ipc_reload=False)
-        except Exception as exc:
-            self._import_status_row.set_subtitle(f"Remove failed: {exc}")
+    def _confirm_remove(self, slug: str, title: str) -> None:
+        dlg = Adw.AlertDialog(
+            heading="Remove",
+            body=f"{title} ({slug})",
+        )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("delete", "Remove")
+        dlg.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+
+        def on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp != "delete":
+                return
+            try:
+                run_remove_module(self._owner._config_dir, slug)
+                self._toast(f"Removed: {slug}")
+                self._owner.reload_all(trigger_ipc_reload=False)
+                self.refresh()
+            except Exception as exc:
+                self._toast(f"Failed: {exc}")
+
+        dlg.connect("response", on_resp)
+        dlg.present(self)
+
+    def _module_plugins_and_slots(self, slug: str) -> tuple[list[dict[str, Any]], list[str]]:
+        plugins = self._owner._catalog.get("plugins", [])
+        owned = [p for p in plugins if plugin_belongs_to_module(p, slug)]
+        slot_order = [s[0] for s in SLOTS]
+        provides_set: set[str] = set()
+        for p in owned:
+            for sk in p.get("provides") or []:
+                provides_set.add(sk)
+        ordered_slots = [sk for sk in slot_order if sk in provides_set]
+        return owned, ordered_slots
+
+    def _has_module_settings(self, owned: list[dict[str, Any]]) -> bool:
+        for p in owned:
+            s = p.get("config_schema") or {}
+            if any(is_module_scoped_field(f) for f in s.get("fields") or []):
+                return True
+            if any(is_module_scoped_action(a) for a in s.get("custom_actions") or []):
+                return True
+        return False
+
+    def refresh(self) -> None:
+        for r in self._rows:
+            self._list_grp.remove(r)
+        self._rows.clear()
+
+        modules = self._owner._modules
+        if not modules:
+            empty = Adw.ActionRow(title="No Modules")
+            empty.add_prefix(Gtk.Image(icon_name="application-x-addon-symbolic"))
+            self._list_grp.add(empty)
+            self._rows.append(empty)
+            return
+
+        for m in modules:
+            slug = m.get("slug", "module")
+            manifest = m.get("manifest") or {}
+            title = manifest.get("name") or slug
+            ver = manifest.get("version") or ""
+            src = m.get("source", "")
+            owned, provided_slots = self._module_plugins_and_slots(slug)
+            has_settings = self._has_module_settings(owned)
+
+            row = Adw.PreferencesRow()
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            outer.set_margin_top(10)
+            outer.set_margin_bottom(10)
+            outer.set_margin_start(14)
+            outer.set_margin_end(14)
+
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            top.append(Gtk.Image(icon_name="application-x-addon-symbolic", pixel_size=18))
+
+            title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, hexpand=True)
+            name_lbl = Gtk.Label(label=title, xalign=0)
+            name_lbl.add_css_class("heading")
+            name_lbl.set_ellipsize(3)
+            title_box.append(name_lbl)
+            meta_txt = f"{slug} · v{ver}" if ver else slug
+            meta_lbl = Gtk.Label(label=meta_txt)
+            meta_lbl.add_css_class("dim-label")
+            meta_lbl.add_css_class("caption")
+            title_box.append(meta_lbl)
+            if src:
+                title_box.set_tooltip_text(src)
+            top.append(title_box)
+
+            actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+            cfg_btn = make_icon_button("emblem-system-symbolic", tooltip="Settings")
+            cfg_btn.add_css_class("flat")
+            cfg_btn.add_css_class("keybay-square-btn")
+            cfg_btn.set_sensitive(has_settings)
+            cfg_btn.connect("clicked", lambda _b, s=slug: self.open_module_settings(s))
+            actions.append(cfg_btn)
+
+            upd_btn = make_icon_button("view-refresh-symbolic", tooltip="Update")
+            upd_btn.add_css_class("flat")
+            upd_btn.add_css_class("keybay-square-btn")
+            upd_btn.connect("clicked", lambda _b, s=src: self._start_import(s))
+            actions.append(upd_btn)
+
+            rem_btn = make_icon_button("user-trash-symbolic", tooltip="Remove")
+            rem_btn.add_css_class("flat")
+            rem_btn.add_css_class("destructive-action")
+            rem_btn.add_css_class("keybay-square-btn")
+            rem_btn.connect("clicked", lambda _b, s=slug, t=title: self._confirm_remove(s, t))
+            actions.append(rem_btn)
+
+            top.append(actions)
+            outer.append(top)
+
+            provided_set = set(provided_slots)
+            caps_strip = Gtk.Box(
+                orientation=Gtk.Orientation.HORIZONTAL,
+                spacing=4,
+                homogeneous=True,
+                margin_start=28,
+            )
+            for sk, slot_lbl, _st, icon_name in SLOTS:
+                caps_strip.append(make_slot_badge(slot_lbl, icon_name, active=(sk in provided_set)))
+            outer.append(caps_strip)
+
+            row.set_child(outer)
+            self._list_grp.add(row)
+            self._rows.append(row)
+
+    def open_module_settings(self, slug: str) -> None:
+        m_meta = next((m for m in self._owner._modules if m.get("slug") == slug), None)
+        title = ((m_meta or {}).get("manifest") or {}).get("name") or slug
+        owned, _ = self._module_plugins_and_slots(slug)
+
+        nav_page = Adw.NavigationPage(title=f"{title} — Settings", tag=f"module:{slug}")
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(Adw.HeaderBar())
+        pref_page = Adw.PreferencesPage()
+        toolbar.set_content(pref_page)
+        nav_page.set_child(toolbar)
+
+        built_any = False
+        for p in owned:
+            groups = self._owner._build_plugin_groups(
+                p,
+                scope="module",
+                parent_win=self,
+                toast_fn=self._toast,
+            )
+            for grp in groups:
+                pref_page.add(grp)
+                built_any = True
+
+        if not built_any:
+            grp = Adw.PreferencesGroup()
+            empty = Adw.ActionRow(title="No Settings")
+            empty.add_prefix(Gtk.Image(icon_name="emblem-system-symbolic"))
+            grp.add(empty)
+            pref_page.add(grp)
+
+        self._nav.push(nav_page)
+
+
+class KeybaySettingsWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application, config_dir: Path) -> None:
+        super().__init__(application=app, title="Keybay", icon_name="dev.keybay.Settings")
+        self.set_default_size(900, 740)
+
+        css = Gtk.CssProvider()
+        css.load_from_data(UI_CSS)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+        self._config_dir = config_dir
+        self._config_path = config_dir / "config.toml"
+        self._save_timer_id: int | None = None
+        self._rebuilding = False
+        self._manager_win: ModuleManagerWindow | None = None
+        self._general_dlg: Adw.PreferencesDialog | None = None
+        self._status_row: Adw.ActionRow | None = None
+        self._status_icon: Gtk.Image | None = None
+        self._last_error: str | None = None
+
+        self._stack = Adw.ViewStack()
+
+        header = Adw.HeaderBar()
+        hdr_app_icon = Gtk.Image(icon_name="dev.keybay.Settings", pixel_size=22, margin_start=4)
+        header.pack_start(hdr_app_icon)
+        header.set_title_widget(Adw.WindowTitle(title="Keybay"))
+
+        hdr_reload_btn = Gtk.Button(
+            icon_name="view-refresh-symbolic",
+            tooltip_text="Reload",
+        )
+        hdr_reload_btn.add_css_class("keybay-square-btn")
+        hdr_reload_btn.connect("clicked", lambda *_: self.reload_all(trigger_ipc_reload=True))
+        header.pack_end(hdr_reload_btn)
+
+        hdr_modules_btn = make_icon_button("application-x-addon-symbolic", "Modules", "Manage Modules")
+        hdr_modules_btn.connect("clicked", lambda *_: self.open_module_manager())
+        header.pack_end(hdr_modules_btn)
+
+        hdr_general_btn = Gtk.Button(
+            icon_name="emblem-system-symbolic",
+            tooltip_text="General",
+        )
+        hdr_general_btn.add_css_class("keybay-square-btn")
+        hdr_general_btn.connect("clicked", lambda *_: self.open_general_dialog())
+        header.pack_end(hdr_general_btn)
+
+        # Full-width top tab bar below HeaderBar so tabs never crowd
+        tab_switcher = Adw.InlineViewSwitcher(
+            stack=self._stack,
+            display_mode=Adw.InlineViewSwitcherDisplayMode.BOTH,
+            homogeneous=False,
+            halign=Gtk.Align.CENTER,
+        )
+        tab_bar_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, halign=Gtk.Align.CENTER)
+        tab_bar_box.add_css_class("keybay-tab-bar")
+        tab_bar_box.append(tab_switcher)
+
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(header)
+        toolbar.add_top_bar(tab_bar_box)
+        toolbar.set_content(self._stack)
+        self._toast_overlay = Adw.ToastOverlay()
+        self._toast_overlay.set_child(toolbar)
+        self.set_content(self._toast_overlay)
+
+        # Tabs: One tab per pipeline slot (Keymap..Layout)
+        self._slot_pages: dict[str, Adw.PreferencesPage] = {}
+        self._slot_selector_groups: dict[str, Adw.PreferencesGroup] = {}
+        self._slot_selector_rows: dict[str, Adw.ComboRow | None] = {}
+        self._slot_schema_groups: dict[str, list[Adw.PreferencesGroup]] = {}
+
+        for slot_key, tab_label, _slot_title, icon_name in SLOTS:
+            page = Adw.PreferencesPage()
+            sel_grp = Adw.PreferencesGroup(title="Plugin")
+            page.add(sel_grp)
+            self._stack.add_titled_with_icon(page, slot_key, tab_label, icon_name)
+            self._slot_pages[slot_key] = page
+            self._slot_selector_groups[slot_key] = sel_grp
+            self._slot_selector_rows[slot_key] = None
+            self._slot_schema_groups[slot_key] = []
+
+        self._catalog: dict[str, Any] = {}
+        self._config: dict[str, Any] = {}
+        self._modules: list[dict[str, Any]] = []
+        self._live_connected = False
+
+        self.reload_all(trigger_ipc_reload=False)
+
+    def open_module_manager(self, module_slug: str | None = None) -> None:
+        if self._manager_win is None or not self._manager_win.get_visible():
+            self._manager_win = ModuleManagerWindow(self, initial_module_slug=module_slug)
+            self._manager_win.present()
+        else:
+            self._manager_win.refresh()
+            if module_slug:
+                self._manager_win.open_module_settings(module_slug)
+            self._manager_win.present()
+
+    def open_general_dialog(self) -> None:
+        if self._general_dlg is not None:
+            return
+        dlg = Adw.PreferencesDialog(
+            title="General",
+            search_enabled=False,
+            content_width=440,
+            content_height=420,
+        )
+        page = Adw.PreferencesPage()
+
+        status_grp = Adw.PreferencesGroup(title="Status")
+        status_row = Adw.ActionRow(title="Loading…")
+        status_icon = Gtk.Image(icon_name="network-offline-symbolic")
+        status_row.add_prefix(status_icon)
+        open_dir_btn = make_icon_button("folder-open-symbolic", tooltip="Config Folder")
+        open_dir_btn.connect("clicked", self._on_open_config_dir)
+        status_row.add_suffix(open_dir_btn)
+        status_grp.add(status_row)
+        page.add(status_grp)
+
+        page.add(self._build_runtime_group())
+        dlg.add(page)
+
+        self._general_dlg = dlg
+        self._status_row = status_row
+        self._status_icon = status_icon
+        self._update_status_row()
+
+        def on_closed(_d: Adw.Dialog) -> None:
+            self._general_dlg = None
+            self._status_row = None
+            self._status_icon = None
+
+        dlg.connect("closed", on_closed)
+        dlg.present(self)
+
+    def _on_open_config_dir(self, *_args: Any) -> None:
+        self._config_dir.mkdir(parents=True, exist_ok=True)
+        (self._config_dir / "plugins").mkdir(parents=True, exist_ok=True)
+        subprocess.Popen(["xdg-open", str(self._config_dir)])
 
     def reload_all(self, trigger_ipc_reload: bool = False) -> None:
         if trigger_ipc_reload:
@@ -571,8 +1002,11 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
                 pass
         try:
             self._catalog, self._live_connected = fetch_catalog(self._config_dir)
+            self._last_error = None
         except Exception as exc:
-            self._status_row.set_subtitle(f"Failed to load catalog: {exc}")
+            self._last_error = str(exc)
+            self._update_status_row()
+            self._show_toast(f"Error: {exc}")
             return
         try:
             self._modules = fetch_modules(self._config_dir)
@@ -580,37 +1014,30 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
             self._modules = []
         self._config = load_config_toml(self._config_path)
         self._rebuild_ui()
+        if self._manager_win is not None and self._manager_win.get_visible():
+            self._manager_win.refresh()
 
     def _update_status_row(self) -> None:
+        if self._status_row is None or self._status_icon is None:
+            return
+        if self._last_error:
+            self._status_icon.set_from_icon_name("network-offline-symbolic")
+            self._status_row.set_title("Error")
+            self._status_row.set_subtitle(GLib.markup_escape_text(self._last_error))
+            return
         status = self._catalog.get("status", {})
         gen = status.get("generation", 0)
         err = status.get("last_reload_error")
-        mode_lbl = "Live connected to fcitx5" if self._live_connected else "Offline (changes saved to config.toml)"
-        if err:
-            self._status_row.set_subtitle(f"{mode_lbl} • Reload error: {err}")
+        if self._live_connected:
+            self._status_icon.set_from_icon_name("network-transmit-receive-symbolic")
+            self._status_row.set_title("fcitx5")
         else:
-            self._status_row.set_subtitle(f"{mode_lbl} • Generation #{gen}")
-
-    def _rebuild_overview_summary(self, by_id: dict[str, dict[str, Any]]) -> None:
-        for row in self._summary_rows:
-            self._summary_group.remove(row)
-        self._summary_rows.clear()
-
-        slots_cfg = self._config.get("slots", {})
-        for slot_key, tab_label, slot_title, _slot_desc, _icon_name in SLOTS:
-            pid = slots_cfg.get(slot_key, DEFAULT_SLOTS[slot_key])
-            meta = by_id.get(pid)
-            pname = meta.get("name", pid) if meta else pid
-            row = Adw.ActionRow(
-                title=slot_title,
-                subtitle=GLib.markup_escape_text(f"{pname} ({pid})"),
-            )
-            jump_btn = Gtk.Button(label=f"Open {tab_label}")
-            jump_btn.set_valign(Gtk.Align.CENTER)
-            jump_btn.connect("clicked", lambda _b, sk=slot_key: self._stack.set_visible_child_name(sk))
-            row.add_suffix(jump_btn)
-            self._summary_group.add(row)
-            self._summary_rows.append(row)
+            self._status_icon.set_from_icon_name("network-offline-symbolic")
+            self._status_row.set_title("Offline")
+        if err:
+            self._status_row.set_subtitle(GLib.markup_escape_text(f"Error: {err}"))
+        else:
+            self._status_row.set_subtitle(f"#{gen}" if self._live_connected else "config.toml")
 
     def _rebuild_slot_tab(
         self,
@@ -631,11 +1058,12 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
         self._slot_schema_groups[slot_key] = []
 
         slots_cfg = self._config.get("slots", {})
-        slot_title = next(st for sk, _tl, st, _sd, _ic in SLOTS if sk == slot_key)
+        _sk, tab_label, _st, icon_name = SLOT_BY_KEY[slot_key]
         candidates = [p for p in plugins if slot_key in (p.get("provides") or [])]
         current_id = slots_cfg.get(slot_key, DEFAULT_SLOTS[slot_key])
 
-        row = Adw.ComboRow(title=slot_title, subtitle="Choose plugin active in this slot")
+        row = Adw.ComboRow(title=tab_label)
+        row.add_prefix(Gtk.Image(icon_name=icon_name))
         model = Gtk.StringList()
         selected_idx = 0
         for idx, p in enumerate(candidates):
@@ -648,12 +1076,13 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
         if candidates:
             row.set_selected(selected_idx)
         row.connect("notify::selected", self._make_slot_changed_cb(slot_key, candidates))
+
+        meta = by_id.get(current_id)
         sel_grp.add(row)
         self._slot_selector_rows[slot_key] = row
 
-        meta = by_id.get(current_id)
         if meta:
-            groups = self._build_plugin_groups(meta)
+            groups = self._build_plugin_groups(meta, scope="slot")
             for grp in groups:
                 page.add(grp)
             self._slot_schema_groups[slot_key] = groups
@@ -666,16 +1095,7 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
             plugins = self._catalog.get("plugins", [])
             by_id = {p["id"]: p for p in plugins}
 
-            self._rebuild_overview_summary(by_id)
-            self._rebuild_modules_group()
-
-            if self._runtime_group is not None:
-                self._overview_page.remove(self._runtime_group)
-                self._runtime_group = None
-            self._runtime_group = self._build_runtime_group()
-            self._overview_page.add(self._runtime_group)
-
-            for slot_key, _tl, _st, _sd, _ic in SLOTS:
+            for slot_key, _tl, _st, _ic in SLOTS:
                 self._rebuild_slot_tab(slot_key, plugins, by_id)
         finally:
             self._rebuilding = False
@@ -702,47 +1122,10 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
             plugins = self._catalog.get("plugins", [])
             by_id = {p["id"]: p for p in plugins}
             self._rebuild_slot_tab(slot_key, plugins, by_id)
-            self._rebuild_overview_summary(by_id)
         finally:
             self._rebuilding = False
         GLib.timeout_add(120, self._poll_live_status_once)
         return False
-
-    def _rebuild_modules_group(self) -> None:
-        for row in self._module_rows:
-            self._modules_group.remove(row)
-        self._module_rows.clear()
-
-        if not self._modules:
-            row = Adw.ActionRow(
-                title="No external modules imported",
-                subtitle="Built-in fallback plugins are active; import Mozc, Hazkey, or any Git module above",
-            )
-            self._modules_group.add(row)
-            self._module_rows.append(row)
-            return
-
-        for m in self._modules:
-            slug = m.get("slug", "module")
-            manifest = m.get("manifest") or {}
-            title = manifest.get("name") or slug
-            src = m.get("source", "")
-            row = Adw.ActionRow(
-                title=GLib.markup_escape_text(f"{title} [{slug}]"),
-                subtitle=GLib.markup_escape_text(src),
-            )
-            upd_btn = Gtk.Button(label="Update")
-            upd_btn.set_valign(Gtk.Align.CENTER)
-            upd_btn.connect("clicked", lambda _b, s=src: self._start_import(s))
-            row.add_suffix(upd_btn)
-
-            rem_btn = Gtk.Button(label="Remove")
-            rem_btn.add_css_class("destructive-action")
-            rem_btn.set_valign(Gtk.Align.CENTER)
-            rem_btn.connect("clicked", lambda _b, sl=slug: self._on_remove_module(sl))
-            row.add_suffix(rem_btn)
-            self._modules_group.add(row)
-            self._module_rows.append(row)
 
     def _poll_live_status_once(self) -> bool:
         live = query_control_socket("status")
@@ -760,14 +1143,13 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
     def _flush_save(self) -> bool:
         self._save_timer_id = None
         self._save_now()
-        GLib.timeout_add(120, self._poll_live_status_once)
         return False
 
     def _save_now(self) -> None:
-        try:
-            save_config_toml(self._config_path, self._config)
-        except Exception as exc:
-            self._status_row.set_subtitle(f"Save failed: {exc}")
+        if self._rebuilding:
+            return
+        save_config_toml(self._config_path, self._config)
+        GLib.timeout_add(140, self._poll_live_status_once)
 
     def _get_plugin_val(self, plugin_id: str, key: str, default: Any) -> Any:
         return self._config.get("plugins", {}).get(plugin_id, {}).get(key, default)
@@ -784,109 +1166,115 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
         btn: Gtk.Button,
         plugin_id: str,
         act: dict[str, Any],
+        toast_fn: Any = None,
     ) -> None:
         action_id = act["id"]
         label = act.get("label", action_id)
-        orig_label = btn.get_label()
+        toast = toast_fn or self._show_toast
         btn.set_sensitive(False)
-        btn.set_label("Working…")
 
         def worker() -> None:
             try:
                 res = run_custom_action(self._config_dir, plugin_id, action_id)
-                msg = res.get("message") or f"{label}: completed"
+                msg = res.get("message") or f"{label}: Done"
                 GLib.idle_add(on_done, msg, None)
             except Exception as exc:
                 GLib.idle_add(on_done, None, str(exc))
 
         def on_done(msg: str | None, err: str | None) -> bool:
             btn.set_sensitive(True)
-            btn.set_label(orig_label)
             if err:
-                self._show_toast(f"{label} failed: {err}")
+                toast(f"{label}: {err}")
             else:
-                self._show_toast(msg or f"{label} completed")
+                toast(msg or f"{label}: Done")
             return False
 
         threading.Thread(target=worker, daemon=True).start()
 
-    @staticmethod
-    def _split_field_category(field: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
-        desc = field.get("description") or ""
-        if desc.startswith("[") and "]" in desc:
-            end = desc.index("]")
-            cat = desc[1:end].strip()
-            rest = desc[end + 1 :].lstrip()
-            cloned = dict(field)
-            cloned["description"] = rest
-            return (cat or None), cloned
-        return None, field
-
-    def _build_plugin_groups(self, meta: dict[str, Any]) -> list[Adw.PreferencesGroup]:
+    def _build_plugin_groups(
+        self,
+        meta: dict[str, Any],
+        scope: str = "slot",
+        parent_win: Gtk.Window | None = None,
+        toast_fn: Any = None,
+    ) -> list[Adw.PreferencesGroup]:
         schema = meta.get("config_schema") or {}
         plugin_id = schema.get("plugin_id") or meta["id"]
-        base_title = schema.get("display_name") or meta.get("name") or plugin_id
-        base_desc = schema.get("description") or ""
+        all_fields = schema.get("fields") or []
+        all_actions = schema.get("custom_actions") or []
 
-        fields = schema.get("fields") or []
-        custom_actions = schema.get("custom_actions") or []
-        if not fields and not custom_actions:
-            grp = Adw.PreferencesGroup(title=GLib.markup_escape_text(base_title))
-            if base_desc:
-                grp.set_description(GLib.markup_escape_text(base_desc))
-            empty_row = Adw.ActionRow(
-                title=f"{meta.get('name', plugin_id)}",
-                subtitle="No additional settings for this module",
-            )
-            grp.add(empty_row)
-            return [grp]
+        if scope == "module":
+            fields = [f for f in all_fields if is_module_scoped_field(f)]
+            custom_actions = [a for a in all_actions if is_module_scoped_action(a)]
+            if not fields and not custom_actions:
+                return []
+        else:
+            fields = [f for f in all_fields if not is_module_scoped_field(f)]
+            custom_actions = [a for a in all_actions if not is_module_scoped_action(a)]
+            if not fields and not custom_actions:
+                grp = Adw.PreferencesGroup()
+                empty_row = Adw.ActionRow(title="No Settings")
+                empty_row.add_prefix(Gtk.Image(icon_name="preferences-other-symbolic"))
+                grp.add(empty_row)
+                return [grp]
 
         groups: list[Adw.PreferencesGroup] = []
         bucket_map: dict[str, Adw.PreferencesGroup] = {}
         for raw_field in fields:
-            cat, clean_field = self._split_field_category(raw_field)
+            cat, clean_field = split_field_category(raw_field)
             key_name = cat or "__default__"
             grp = bucket_map.get(key_name)
             if grp is None:
-                title = f"{base_title} — {cat}" if cat else base_title
+                title = CATEGORY_LABELS[cat][0] if (cat and cat in CATEGORY_LABELS) else (cat or "Settings")
                 grp = Adw.PreferencesGroup(title=GLib.markup_escape_text(title))
-                if not groups and base_desc:
-                    grp.set_description(GLib.markup_escape_text(base_desc))
                 bucket_map[key_name] = grp
                 groups.append(grp)
-            grp.add(self._build_field_row(plugin_id, clean_field))
+            grp.add(self._build_field_row(plugin_id, clean_field, cat=cat, parent_win=parent_win))
 
         if custom_actions:
-            tools_grp = Adw.PreferencesGroup(
-                title=GLib.markup_escape_text(f"{base_title} — Tools & Maintenance"),
-                description="Live backend dialogs, cache/history maintenance, and server synchronization",
-            )
+            tools_grp = Adw.PreferencesGroup(title="Tools")
             for act in custom_actions:
-                act_row = Adw.ActionRow(
-                    title=GLib.markup_escape_text(act.get("label", act["id"])),
-                    subtitle=GLib.markup_escape_text(act.get("description") or ""),
-                )
                 act_id = act["id"]
-                btn_lbl = "Open" if ("dialog" in act_id or "tool" in act_id or "open_" in act_id) else "Run"
-                btn = Gtk.Button(label=btn_lbl)
-                btn.set_valign(Gtk.Align.CENTER)
-                btn.connect("clicked", lambda b, pid=plugin_id, a=act: self._trigger_custom_action(b, pid, a))
+                act_row = Adw.ActionRow(title=GLib.markup_escape_text(act.get("label", act_id)))
+                act_row.add_prefix(Gtk.Image(icon_name=icon_for_action(act_id)))
+                if act.get("description"):
+                    act_row.set_tooltip_text(act["description"])
+                is_open = "dialog" in act_id or "tool" in act_id or "open_" in act_id or "edit_" in act_id
+                btn = make_icon_button(
+                    "go-next-symbolic" if is_open else "media-playback-start-symbolic",
+                    "Open" if is_open else "Run",
+                )
+                btn.connect(
+                    "clicked",
+                    lambda b, pid=plugin_id, a=act: self._trigger_custom_action(b, pid, a, toast_fn=toast_fn),
+                )
                 act_row.add_suffix(btn)
                 tools_grp.add(act_row)
             groups.append(tools_grp)
 
         return groups
 
-    def _build_field_row(self, plugin_id: str, field: dict[str, Any]) -> Gtk.Widget:
+    def _build_field_row(
+        self,
+        plugin_id: str,
+        field: dict[str, Any],
+        cat: str | None = None,
+        parent_win: Gtk.Window | None = None,
+    ) -> Gtk.Widget:
         key = field["key"]
         label = GLib.markup_escape_text(field.get("label", key))
-        desc = GLib.markup_escape_text(field.get("description") or "")
+        desc = field.get("description") or ""
         spec = field["spec"]
         kind = spec["kind"]
+        prefix_icon = icon_for_field(field, cat=cat)
+        win = parent_win or self
 
         if kind == "toggle":
             cur = bool(self._get_plugin_val(plugin_id, key, spec["default"]))
-            row = Adw.SwitchRow(title=label, subtitle=desc)
+            row = Adw.SwitchRow(title=label)
+            row.add_prefix(Gtk.Image(icon_name=prefix_icon))
+            if desc:
+                row.set_tooltip_text(desc)
             row.set_active(cur)
             row.connect("notify::active", lambda r, _: self._set_plugin_val(plugin_id, key, r.get_active()))
             return row
@@ -900,7 +1288,10 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
                 step_increment=float(spec.get("step", 1)),
                 page_increment=float(spec.get("step", 1) * 5),
             )
-            row = Adw.SpinRow(title=label, subtitle=desc, adjustment=adj, digits=0)
+            row = Adw.SpinRow(title=label, adjustment=adj, digits=0)
+            row.add_prefix(Gtk.Image(icon_name=prefix_icon))
+            if desc:
+                row.set_tooltip_text(desc)
             row.connect("notify::value", lambda r, _: self._set_plugin_val(plugin_id, key, int(round(r.get_value()))))
             return row
 
@@ -913,14 +1304,20 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
                 step_increment=float(spec.get("step", 0.1)),
                 page_increment=float(spec.get("step", 0.1) * 5),
             )
-            row = Adw.SpinRow(title=label, subtitle=desc, adjustment=adj, digits=2)
+            row = Adw.SpinRow(title=label, adjustment=adj, digits=2)
+            row.add_prefix(Gtk.Image(icon_name=prefix_icon))
+            if desc:
+                row.set_tooltip_text(desc)
             row.connect("notify::value", lambda r, _: self._set_plugin_val(plugin_id, key, float(r.get_value())))
             return row
 
         if kind == "select":
             options = spec.get("options", [])
             cur = str(self._get_plugin_val(plugin_id, key, spec["default"]))
-            row = Adw.ComboRow(title=label, subtitle=desc)
+            row = Adw.ComboRow(title=label)
+            row.add_prefix(Gtk.Image(icon_name=prefix_icon))
+            if desc:
+                row.set_tooltip_text(desc)
             model = Gtk.StringList()
             sel = 0
             for i, opt in enumerate(options):
@@ -941,9 +1338,11 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
 
         if kind == "file_path":
             cur = str(self._get_plugin_val(plugin_id, key, spec["default"]))
-            row = Adw.ActionRow(title=label, subtitle=GLib.markup_escape_text(cur or "Not selected"))
-            pick_btn = Gtk.Button(label="Browse…")
-            pick_btn.set_valign(Gtk.Align.CENTER)
+            row = Adw.ActionRow(title=label, subtitle=GLib.markup_escape_text(cur or "None"))
+            row.add_prefix(Gtk.Image(icon_name="folder-open-symbolic"))
+            if desc:
+                row.set_tooltip_text(desc)
+            pick_btn = make_icon_button("folder-open-symbolic", "Select")
 
             def on_pick(_btn: Gtk.Button) -> None:
                 dlg = Gtk.FileDialog(title=field.get("label", key))
@@ -958,7 +1357,7 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
                     except GLib.Error:
                         pass
 
-                dlg.open(self, None, done)
+                dlg.open(win, None, done)
 
             pick_btn.connect("clicked", on_pick)
             row.add_suffix(pick_btn)
@@ -968,14 +1367,15 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
             cur = str(self._get_plugin_val(plugin_id, key, spec["default"]))
             row = Adw.EntryRow(title=label)
             row.set_text(cur)
+            if desc:
+                row.set_tooltip_text(desc)
             row.connect("changed", lambda r: self._set_plugin_val(plugin_id, key, r.get_text()))
 
-            cap_btn = Gtk.Button(label="Capture Key")
-            cap_btn.set_valign(Gtk.Align.CENTER)
+            cap_btn = make_icon_button("input-keyboard-symbolic", "Key", "Capture Key")
 
             def on_capture(_btn: Gtk.Button) -> None:
                 dlg = KeyCaptureDialog(
-                    self,
+                    win,
                     field.get("label", key),
                     row.get_text(),
                     lambda new_val: row.set_text(new_val),
@@ -990,22 +1390,22 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
         cur = str(self._get_plugin_val(plugin_id, key, spec.get("default", "")))
         row = Adw.EntryRow(title=label)
         row.set_text(cur)
+        if desc:
+            row.set_tooltip_text(desc)
         row.connect("changed", lambda r: self._set_plugin_val(plugin_id, key, r.get_text()))
         return row
 
     def _build_runtime_group(self) -> Adw.PreferencesGroup:
         rt = self._config.setdefault("runtime", {})
-        grp = Adw.PreferencesGroup(title="Runtime Settings")
+        grp = Adw.PreferencesGroup(title="Runtime")
 
         init_options = [
-            ("ime_on", "IME On (Hiragana)"),
-            ("direct", "Direct (ASCII Passthrough)"),
+            ("ime_on", "IME On"),
+            ("direct", "Direct"),
         ]
         cur_init = str(rt.get("initial_ime_state", "ime_on")).lower()
-        init_row = Adw.ComboRow(
-            title="Initial IME State",
-            subtitle="Default input mode when starting a new session or application",
-        )
+        init_row = Adw.ComboRow(title="Initial Mode")
+        init_row.add_prefix(Gtk.Image(icon_name="input-keyboard-symbolic"))
         init_model = Gtk.StringList()
         init_sel = 0
         for i, (val, lbl) in enumerate(init_options):
@@ -1024,10 +1424,9 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
         init_row.connect("notify::selected", on_init_mode)
         grp.add(init_row)
 
-        log_row = Adw.SwitchRow(
-            title="Record Session Log (JSONL)",
-            subtitle="Appends key and commit events to ~/.local/share/keybay/logs/session.jsonl",
-        )
+        log_row = Adw.SwitchRow(title="Session Log")
+        log_row.add_prefix(Gtk.Image(icon_name="document-save-symbolic"))
+        log_row.set_tooltip_text("~/.local/share/keybay/logs/session.jsonl")
         log_row.set_active(bool(rt.get("log_session_jsonl", False)))
 
         def on_log(r: Adw.SwitchRow, _p: Any) -> None:
@@ -1044,12 +1443,8 @@ class KeybaySettingsWindow(Adw.ApplicationWindow):
             step_increment=10.0,
             page_increment=50.0,
         )
-        timeout_row = Adw.SpinRow(
-            title="Wasm Execution Timeout (ms)",
-            subtitle="Safely isolates Wasm plugins that exceed this execution budget",
-            adjustment=timeout_adj,
-            digits=0,
-        )
+        timeout_row = Adw.SpinRow(title="Wasm Timeout (ms)", adjustment=timeout_adj, digits=0)
+        timeout_row.add_prefix(Gtk.Image(icon_name="preferences-system-time-symbolic"))
 
         def on_timeout(r: Adw.SpinRow, _p: Any) -> None:
             self._config.setdefault("runtime", {})["wasm_timeout_ms"] = int(round(r.get_value()))
@@ -1065,6 +1460,10 @@ class KeybaySettingsApp(Adw.Application):
     def __init__(self, config_dir: Path) -> None:
         super().__init__(application_id="dev.keybay.Settings")
         self._config_dir = config_dir
+
+    def do_startup(self) -> None:
+        Adw.Application.do_startup(self)
+        Gtk.Window.set_default_icon_name("dev.keybay.Settings")
 
     def do_activate(self) -> None:
         win = self.props.active_window

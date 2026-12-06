@@ -28,4 +28,17 @@ install(PROGRAMS "${CMAKE_SOURCE_DIR}/keybay-settings/keybay_settings.py"
         RENAME keybay-settings
         DESTINATION "${FCITX_INSTALL_BINDIR}")
 install(FILES "${CMAKE_SOURCE_DIR}/keybay-settings/keybay-settings.desktop"
+        RENAME dev.keybay.Settings.desktop
         DESTINATION "${FCITX_INSTALL_DATADIR}/applications")
+install(FILES "${CMAKE_SOURCE_DIR}/assets/icons/keybay.svg"
+        RENAME keybay.svg
+        DESTINATION "${FCITX_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
+install(FILES "${CMAKE_SOURCE_DIR}/assets/icons/keybay.svg"
+        RENAME fcitx-keybay.svg
+        DESTINATION "${FCITX_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
+install(FILES "${CMAKE_SOURCE_DIR}/assets/icons/keybay.svg"
+        RENAME org.fcitx.Fcitx5.fcitx-keybay.svg
+        DESTINATION "${FCITX_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
+install(FILES "${CMAKE_SOURCE_DIR}/assets/icons/keybay.svg"
+        RENAME dev.keybay.Settings.svg
+        DESTINATION "${FCITX_INSTALL_DATADIR}/icons/hicolor/scalable/apps")

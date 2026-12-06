@@ -2,7 +2,8 @@
 Name=Keybay Settings
 Comment=Configure Keybay 5-slot IME plugins and keybindings
 Exec=keybay-settings
-Icon=preferences-desktop-keyboard
+Icon=dev.keybay.Settings
+StartupWMClass=dev.keybay.Settings
 Terminal=false
 Type=Application
 Categories=Settings;System;Utility;

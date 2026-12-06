@@ -184,7 +184,15 @@ export interface ConfigField {
   key: string;
   label: string;
   description?: string;
+  scope?: 'slot' | 'module';
   spec: ConfigFieldKind;
+}
+
+export interface CustomAction {
+  id: string;
+  label: string;
+  description?: string;
+  scope?: 'slot' | 'module';
 }
 
 export interface ConfigSchema {
@@ -192,6 +200,7 @@ export interface ConfigSchema {
   display_name: string;
   description?: string;
   fields: ConfigField[];
+  custom_actions?: CustomAction[];
 }
 
 export interface PluginManifest {

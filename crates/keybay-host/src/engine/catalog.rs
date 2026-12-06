@@ -111,12 +111,15 @@ impl KeybayEngine {
         seen_ids: &mut HashSet<String>,
     ) {
         for m in discover_modules(&self.collect_module_roots()) {
+            let slug = m.record.slug.clone();
             if let Some(lib_path) = m.record.native_library_path {
                 match self.load_native_library(&lib_path) {
                     Ok(lib) => {
                         for meta in &lib.manifest.plugins {
                             if seen_ids.insert(meta.id.clone()) {
-                                plugins.push(meta.clone());
+                                let mut cloned = meta.clone();
+                                cloned.module_slug = Some(slug.clone());
+                                plugins.push(cloned);
                             }
                         }
                     }
@@ -126,7 +129,7 @@ impl KeybayEngine {
                 }
             }
             for file in &m.record.plugin_files {
-                self.probe_plugin_file(file, plugins, seen_ids);
+                self.probe_plugin_file(file, Some(&slug), plugins, seen_ids);
             }
         }
     }
@@ -144,7 +147,7 @@ impl KeybayEngine {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_file() {
-                    self.probe_plugin_file(&path, plugins, seen_ids);
+                    self.probe_plugin_file(&path, None, plugins, seen_ids);
                 }
             }
         }
@@ -153,6 +156,7 @@ impl KeybayEngine {
     fn probe_plugin_file(
         &self,
         path: &Path,
+        module_slug: Option<&str>,
         plugins: &mut Vec<PluginMetadata>,
         seen_ids: &mut HashSet<String>,
     ) {
@@ -174,6 +178,9 @@ impl KeybayEngine {
                             if meta.config_schema.plugin_id.is_empty() {
                                 meta.config_schema.plugin_id = meta.id.clone();
                             }
+                            if let Some(slug) = module_slug {
+                                meta.module_slug = Some(slug.to_string());
+                            }
                             plugins.push(meta);
                         }
                         h.unload();
@@ -186,7 +193,11 @@ impl KeybayEngine {
             Some("wasm") => match self.wasm_engine.load_component_file(path, "{}".into(), None) {
                 Ok(h) => {
                     if seen_ids.insert(h.metadata.id.clone()) {
-                        plugins.push(h.metadata.clone());
+                        let mut meta = h.metadata.clone();
+                        if let Some(slug) = module_slug {
+                            meta.module_slug = Some(slug.to_string());
+                        }
+                        plugins.push(meta);
                     }
                 }
                 Err(e) => {

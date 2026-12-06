@@ -249,6 +249,7 @@ impl WasmEngine {
             name: manifest.name,
             version: manifest.version,
             provides,
+            module_slug: None,
             config_schema: schema,
         };
 

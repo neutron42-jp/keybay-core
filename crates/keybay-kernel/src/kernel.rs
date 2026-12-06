@@ -1194,12 +1194,13 @@ mod tests {
             if state.phase == SessionPhase::Idle {
                 return Ok(RenderSnapshot::default());
             }
-            let spans = state
+            let mut active_start_byte = 0usize;
+            let spans: Vec<StyledSpan> = state
                 .segments
                 .iter()
                 .enumerate()
-                .map(|(i, s)| StyledSpan {
-                    text: if state.phase == SessionPhase::Converting {
+                .map(|(i, s)| {
+                    let text = if state.phase == SessionPhase::Converting {
                         state
                             .segment_candidates
                             .get(i)
@@ -1208,9 +1209,15 @@ mod tests {
                             .unwrap_or_else(|| s.reading.clone())
                     } else {
                         s.reading.clone()
-                    },
-                    highlight: state.phase == SessionPhase::Converting && i == state.active_segment,
-                    underline: true,
+                    };
+                    if state.phase == SessionPhase::Converting && i < state.active_segment {
+                        active_start_byte += text.len();
+                    }
+                    StyledSpan {
+                        text,
+                        highlight: state.phase == SessionPhase::Converting && i == state.active_segment,
+                        underline: true,
+                    }
                 })
                 .collect();
             let candidates = if state.phase == SessionPhase::Converting {
@@ -1235,7 +1242,11 @@ mod tests {
                 consumed: true,
                 client_preedit: Some(PreeditRender {
                     spans,
-                    cursor_byte: 0,
+                    cursor_byte: if state.phase == SessionPhase::Converting {
+                        active_start_byte
+                    } else {
+                        0
+                    },
                 }),
                 candidates,
                 epoch: state.epoch,
@@ -1516,5 +1527,34 @@ mod tests {
         assert_eq!(r_prefix.commit_text.as_deref(), Some("蚊"));
         assert_eq!(s.preedit.text, "な");
         assert_eq!(s.phase, SessionPhase::Converting);
+    }
+
+    #[test]
+    fn move_segment_moves_preedit_cursor_byte_to_active_segment() {
+        let slots = make_slots();
+        let mut s = SessionState::new(10);
+        Kernel::apply_intents(
+            &slots,
+            &mut s,
+            &[
+                Intent::InputChar { text: "に".into() },
+                Intent::InputChar { text: "ほ".into() },
+                Intent::InputChar { text: "ん".into() },
+                Intent::InputChar { text: "ご".into() },
+                Intent::InputChar { text: "を".into() },
+                Intent::StartConvert,
+            ],
+        )
+        .unwrap();
+        assert_eq!(s.segments.len(), 2);
+        let r0 = slots.layout.render(&s.snapshot()).unwrap();
+        let p0 = r0.client_preedit.unwrap();
+        assert!(p0.spans[0].highlight && !p0.spans[1].highlight);
+        assert_eq!(p0.cursor_byte, 0);
+
+        let r1 = Kernel::apply_intents(&slots, &mut s, &[Intent::MoveSegment { delta: 1 }]).unwrap();
+        let p1 = r1.client_preedit.unwrap();
+        assert!(!p1.spans[0].highlight && p1.spans[1].highlight);
+        assert_eq!(p1.cursor_byte, p1.spans[0].text.len());
     }
 }

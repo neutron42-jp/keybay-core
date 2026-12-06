@@ -55,18 +55,22 @@ export function buildPreeditRender(
   }
   if (opts?.showSegmentFallback && state.phase === 'Converting' && state.segments.length > 0) {
     const segSpans: StyledSpan[] = [];
+    let activeStartByte = 0;
     for (let i = 0; i < state.segments.length; i++) {
       const seg = state.segments[i];
       const cands = state.segment_candidates[i] || [];
       const selIdx = state.selected_candidate[i] ?? 0;
       const surface = cands[selIdx]?.text ?? seg.reading;
+      if (i < state.active_segment) {
+        activeStartByte += utf8ByteLen(surface);
+      }
       segSpans.push({
         text: surface,
         highlight: i === state.active_segment,
         underline: i !== state.active_segment,
       });
     }
-    return { spans: segSpans, cursor_byte: 0 };
+    return { spans: segSpans, cursor_byte: activeStartByte };
   }
   if (state.preedit.text.length === 0 && state.preedit.raw.length === 0) {
     return null;

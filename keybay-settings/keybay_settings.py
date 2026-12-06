@@ -144,20 +144,6 @@ FALLBACK_MODULE_KEYS = {
 }
 
 UI_CSS = b"""
-.keybay-slot-on {
-  border-radius: 6px;
-  padding: 3px 6px;
-  font-size: 0.78em;
-  font-weight: 600;
-  background-color: alpha(@accent_bg_color, 0.14);
-  border: 1px solid alpha(@accent_bg_color, 0.28);
-}
-.keybay-slot-off {
-  border-radius: 6px;
-  padding: 3px 6px;
-  font-size: 0.78em;
-  opacity: 0.24;
-}
 .keybay-tab-bar {
   padding: 4px 12px 8px 12px;
 }
@@ -223,12 +209,18 @@ def query_control_socket(
                 if not data:
                     break
                 chunks.append(data)
-        line = b"".join(chunks).decode("utf-8", errors="replace").strip()
+                if b"\n" in data:
+                    break
+        raw_text = b"".join(chunks).decode("utf-8", errors="replace")
+        line = raw_text.splitlines()[0].strip() if raw_text.strip() else ""
         if not line:
             return None
         resp = json.loads(line)
-        if resp.get("ok"):
+        if resp.get("status") == "ok" or resp.get("ok"):
             return resp.get("data")
+        err_msg = resp.get("message")
+        if err_msg and cmd in {"import_module", "remove_module", "custom_action"}:
+            raise RuntimeError(str(err_msg))
     except OSError:
         return None
     except json.JSONDecodeError:
@@ -530,22 +522,6 @@ def module_slug_for_plugin(meta: dict[str, Any], modules: list[dict[str, Any]]) 
         if s and (pid == s or pid.startswith(f"{s}.")):
             return s
     return None
-
-
-def make_slot_badge(label_text: str, icon_name: str, active: bool) -> Gtk.Widget:
-    box = Gtk.Box(
-        orientation=Gtk.Orientation.HORIZONTAL,
-        spacing=4,
-        halign=Gtk.Align.FILL,
-        hexpand=True,
-    )
-    box.add_css_class("keybay-slot-on" if active else "keybay-slot-off")
-    box.set_valign(Gtk.Align.CENTER)
-    inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, halign=Gtk.Align.CENTER, hexpand=True)
-    inner.append(Gtk.Image(icon_name=icon_name, pixel_size=12))
-    inner.append(Gtk.Label(label=label_text))
-    box.append(inner)
-    return box
 
 
 def make_icon_button(icon_name: str, label: str = "", tooltip: str = "") -> Gtk.Button:
@@ -852,16 +828,9 @@ class ModuleManagerWindow(Adw.Window):
         dlg.connect("response", on_resp)
         dlg.present(self)
 
-    def _module_plugins_and_slots(self, slug: str) -> tuple[list[dict[str, Any]], list[str]]:
+    def _module_plugins(self, slug: str) -> list[dict[str, Any]]:
         plugins = self._owner._catalog.get("plugins", [])
-        owned = [p for p in plugins if plugin_belongs_to_module(p, slug)]
-        slot_order = [s[0] for s in SLOTS]
-        provides_set: set[str] = set()
-        for p in owned:
-            for sk in p.get("provides") or []:
-                provides_set.add(sk)
-        ordered_slots = [sk for sk in slot_order if sk in provides_set]
-        return owned, ordered_slots
+        return [p for p in plugins if plugin_belongs_to_module(p, slug)]
 
     def _has_module_settings(self, owned: list[dict[str, Any]]) -> bool:
         for p in owned:
@@ -891,7 +860,7 @@ class ModuleManagerWindow(Adw.Window):
             title = manifest.get("name") or slug
             ver = manifest.get("version") or ""
             src = m.get("source", "")
-            owned, provided_slots = self._module_plugins_and_slots(slug)
+            owned = self._module_plugins(slug)
             has_settings = self._has_module_settings(owned)
 
             row = Adw.PreferencesRow()
@@ -939,17 +908,6 @@ class ModuleManagerWindow(Adw.Window):
             top.append(actions)
             outer.append(top)
 
-            provided_set = set(provided_slots)
-            caps_strip = Gtk.Box(
-                orientation=Gtk.Orientation.HORIZONTAL,
-                spacing=4,
-                homogeneous=True,
-                margin_start=CARD_INDENT,
-            )
-            for sk, slot_lbl, _st, icon_name in SLOTS:
-                caps_strip.append(make_slot_badge(slot_lbl, icon_name, active=(sk in provided_set)))
-            outer.append(caps_strip)
-
             row.set_child(outer)
             self._list_grp.add(row)
             self._rows.append(row)
@@ -957,7 +915,7 @@ class ModuleManagerWindow(Adw.Window):
     def open_module_settings(self, slug: str) -> None:
         m_meta = next((m for m in self._owner._modules if m.get("slug") == slug), None)
         title = ((m_meta or {}).get("manifest") or {}).get("name") or slug
-        owned, _ = self._module_plugins_and_slots(slug)
+        owned = self._module_plugins(slug)
 
         nav_page = Adw.NavigationPage(title=f"{title} — Settings", tag=f"module:{slug}")
         toolbar = Adw.ToolbarView()

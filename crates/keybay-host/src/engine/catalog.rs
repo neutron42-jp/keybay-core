@@ -156,8 +156,9 @@ impl KeybayEngine {
         plugins: &mut Vec<PluginMetadata>,
         seen_ids: &mut HashSet<String>,
     ) {
-        for dir in self.collect_plugin_dirs(config) {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+        let plugin_dirs = self.collect_plugin_dirs(config);
+        for dir in &plugin_dirs {
+            let Ok(entries) = std::fs::read_dir(dir) else {
                 continue;
             };
             for entry in entries.flatten() {
@@ -165,6 +166,29 @@ impl KeybayEngine {
                 if path.is_file() {
                     self.probe_plugin_file(&path, None, plugins, seen_ids);
                 }
+            }
+        }
+        // Also discover directory-based plugins (same layout as modules: keybay-plugin.toml / keybay-module.toml + optional [native])
+        for m in discover_modules(&plugin_dirs) {
+            let slug = m.record.slug.clone();
+            if let Some(lib_path) = m.record.native_library_path {
+                match self.load_native_library(&lib_path) {
+                    Ok(lib) => {
+                        for meta in &lib.manifest.plugins {
+                            if seen_ids.insert(meta.id.clone()) {
+                                let mut cloned = meta.clone();
+                                cloned.module_slug = Some(slug.clone());
+                                plugins.push(cloned);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(path = %lib_path.display(), "failed to probe native plugin dir: {e}");
+                    }
+                }
+            }
+            for file in &m.record.plugin_files {
+                self.probe_plugin_file(file, Some(&slug), plugins, seen_ids);
             }
         }
     }
@@ -224,9 +248,18 @@ impl KeybayEngine {
         }
     }
 
-    pub(super) fn index_external_native_plugins(&self) -> HashMap<String, NativeIndexEntry> {
+    pub(super) fn index_external_native_plugins(
+        &self,
+        extra_roots: &[PathBuf],
+    ) -> HashMap<String, NativeIndexEntry> {
+        let mut roots = self.collect_module_roots();
+        for r in extra_roots {
+            if !roots.contains(r) {
+                roots.push(r.clone());
+            }
+        }
         let mut out = HashMap::new();
-        for m in discover_modules(&self.collect_module_roots()) {
+        for m in discover_modules(&roots) {
             let Some(lib_path) = m.record.native_library_path else {
                 continue;
             };
@@ -306,12 +339,21 @@ impl KeybayEngine {
 
     pub(super) fn collect_plugin_dirs(&self, config: &KeybayConfig) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
+        if let Some(share_keybay) = self.modules_dir.parent() {
+            let share_plugins = share_keybay.join("plugins");
+            if share_plugins.exists() {
+                dirs.push(share_plugins);
+            }
+        }
         let local_plugins = self.config_dir.join("plugins");
-        if local_plugins.exists() {
+        if local_plugins.exists() && !dirs.contains(&local_plugins) {
             dirs.push(local_plugins);
         }
         for d in &config.runtime.plugin_dirs {
-            dirs.push(PathBuf::from(d));
+            let p = expand_tilde_path(d);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
         }
         dirs
     }
@@ -603,8 +645,24 @@ impl KeybayEngine {
                 }
             }
         }
+        for m in discover_modules(search_dirs) {
+            for path in m.record.plugin_files {
+                if self.file_matches_id(&path, target_id) {
+                    return Some(path);
+                }
+            }
+        }
         None
     }
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
 }
 
 fn ensure_provides(meta: &PluginMetadata, kind: SlotKind) -> Result<()> {

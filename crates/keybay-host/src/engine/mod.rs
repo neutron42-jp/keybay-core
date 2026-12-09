@@ -237,7 +237,7 @@ impl KeybayEngine {
         let mut native_services: HashMap<String, Arc<NativeModuleInstance>> = HashMap::new();
 
         let search_dirs = self.collect_plugin_dirs(&config);
-        let native_index = self.index_external_native_plugins();
+        let native_index = self.index_external_native_plugins(&search_dirs);
         let bridge: Arc<dyn WasmHostBridge> = Arc::new(HostBridgeImpl {
             engine: Arc::downgrade(self),
         });
@@ -315,6 +315,22 @@ impl KeybayEngine {
         let layout = self.bind_layout(&config.slots.layout, &loaded_js)?;
 
         for mw_spec in config.middlewares.all_unique_ids() {
+            if let Some(prefix) = mw_spec.split('.').next()
+                && !native_services.contains_key(prefix)
+                && let Some(entry) = native_index
+                    .values()
+                    .find(|e| e.metadata.id.split('.').next() == Some(prefix))
+            {
+                let _ = self.get_or_instantiate_native(
+                    &entry.lib_path,
+                    &entry.lib,
+                    &config,
+                    &mut native_instances,
+                    &mut native_services,
+                    &mut schemas,
+                    &effects,
+                )?;
+            }
             if loaded_js.contains_key(&mw_spec) {
                 continue;
             }
@@ -398,15 +414,20 @@ impl KeybayEngine {
         if plugins_dir.exists() {
             watch_paths.push(plugins_dir);
         }
+        if let Some(share_keybay) = self.modules_dir.parent() {
+            let share_plugins = share_keybay.join("plugins");
+            if share_plugins.exists() {
+                watch_paths.push(share_plugins);
+            }
+        }
         for mroot in self.collect_module_roots() {
             if mroot.exists() {
                 watch_paths.push(mroot);
             }
         }
         if let Some(active_gen) = self.generation.read().expect("gen lock poisoned").as_ref() {
-            for d in &active_gen.config.runtime.plugin_dirs {
-                let p = PathBuf::from(d);
-                if p.exists() {
+            for p in self.collect_plugin_dirs(&active_gen.config) {
+                if p.exists() && !watch_paths.contains(&p) {
                     watch_paths.push(p);
                 }
             }
@@ -741,22 +762,23 @@ impl KeybayEngine {
             }
         }
 
-        // 2) Fallback: locate external native module in discovered modules and invoke directly.
-        let native_index = self.index_external_native_plugins();
+        // 2) Fallback: locate external native module/plugin in discovered roots and invoke directly.
+        let cfg = active_opt
+            .as_ref()
+            .map(|g| g.config.clone())
+            .unwrap_or_else(|| {
+                let p = self.config_path();
+                if p.exists()
+                    && let Ok(raw) = std::fs::read_to_string(&p)
+                    && let Ok(parsed) = KeybayConfig::parse_toml(&raw)
+                {
+                    return parsed;
+                }
+                KeybayConfig::default()
+            });
+        let plugin_dirs = self.collect_plugin_dirs(&cfg);
+        let native_index = self.index_external_native_plugins(&plugin_dirs);
         if let Some(entry) = native_index.get(plugin_id) {
-            let cfg = active_opt
-                .as_ref()
-                .map(|g| g.config.clone())
-                .unwrap_or_else(|| {
-                    let p = self.config_path();
-                    if p.exists()
-                        && let Ok(raw) = std::fs::read_to_string(&p)
-                        && let Ok(parsed) = KeybayConfig::parse_toml(&raw)
-                    {
-                        return parsed;
-                    }
-                    KeybayConfig::default()
-                });
             let mut cfg_map = serde_json::Map::new();
             for meta in &entry.lib.manifest.plugins {
                 let user_cfg = cfg.plugin_json_config(&meta.id);

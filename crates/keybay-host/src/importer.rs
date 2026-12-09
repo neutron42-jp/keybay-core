@@ -213,10 +213,13 @@ pub fn discover_modules(module_roots: &[PathBuf]) -> Vec<DiscoveredExternalModul
 }
 
 fn read_module_manifest(dir: &Path) -> Result<Option<KeybayModuleManifest>> {
-    let manifest_path = dir.join("keybay-module.toml");
-    if !manifest_path.is_file() {
+    let manifest_path = ["keybay-module.toml", "keybay-plugin.toml"]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file());
+    let Some(manifest_path) = manifest_path else {
         return Ok(None);
-    }
+    };
     let raw = fs::read_to_string(&manifest_path)
         .with_context(|| format!("failed to read {}", manifest_path.display()))?;
     let parsed: KeybayModuleManifest = toml::from_str(&raw)
